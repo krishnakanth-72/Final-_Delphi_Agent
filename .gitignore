@@ -1,0 +1,33 @@
+.venv/
+__pycache__/
+*.pyc
+.cache/
+outputs/
+database/*.db
+database/*.db-wal
+database/*.db-shm
+database/*.db-journal
+.env
+.env.*
+!.env.example
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+*.log
+
+# Research datasets (keep local)
+dataset/
+
+# Generated pipeline results
+results/
+
+# SQLite database files
+*.db
+*.db-wal
+*.db-shm
+*.db-journal

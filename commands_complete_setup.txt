@@ -1,0 +1,117 @@
+# DelphiAgent: Windows PowerShell setup and execution commands
+# Run these commands from the DelphiAgent project root (the folder containing
+# requirements.txt, evidence_extraction.py, evidence_verifier.py, and get_predition.py).
+
+# ---------------------------------------------------------------------------
+# 1. Create and activate the Python 3.11 virtual environment
+# ---------------------------------------------------------------------------
+
+py -3.11 --version
+if ($LASTEXITCODE -ne 0) { throw "Python 3.11 was not found. Install Python 3.11 and retry." }
+
+if (-not (Test-Path ".\.venv\Scripts\Activate.ps1")) {
+    py -3.11 -m venv .venv
+    if ($LASTEXITCODE -ne 0) { throw "Virtual environment creation failed." }
+}
+
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\.venv\Scripts\Activate.ps1
+
+python --version
+python -m pip install --upgrade pip
+if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed." }
+
+# Install/update dependencies from the project's requirements file.
+if (-not (Test-Path ".\requirements.txt")) {
+    throw "requirements.txt was not found. Run this command from the project root."
+}
+python -m pip install -r requirements.txt
+if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
+
+
+# ---------------------------------------------------------------------------
+# 2. Configure the API key for this PowerShell session
+# ---------------------------------------------------------------------------
+# Replace the placeholder with your real key. Do not commit the key to Git
+# or save it in this text file.
+
+$env:CODECRAFT_API_KEY = "YOUR_REAL_API_KEY"
+if ([string]::IsNullOrWhiteSpace($env:CODECRAFT_API_KEY) -or
+    $env:CODECRAFT_API_KEY -eq "YOUR_REAL_API_KEY") {
+    throw "Set a real CODECRAFT_API_KEY before running the pipeline."
+}
+
+
+# ---------------------------------------------------------------------------
+# 3. Run the automated tests before processing the dataset
+# ---------------------------------------------------------------------------
+
+python -m unittest discover -s tests -p "test_pipeline.py" -v
+if ($LASTEXITCODE -ne 0) { throw "Pipeline tests failed. Stop and fix them before continuing." }
+
+python -m unittest discover -s tests -p "test_database.py" -v
+if ($LASTEXITCODE -ne 0) { throw "Database tests failed. Stop and fix them before continuing." }
+
+
+# ---------------------------------------------------------------------------
+# 4. Optional: clear previous RAWFC test outputs
+# ---------------------------------------------------------------------------
+# WARNING: This deletes generated JSON output files for the RAWFC test split.
+# Skip this section if you need to preserve previous results or resume a run.
+
+# Remove-Item ".\results\evidence_extraction\RAWFC\test\*.json" -Force -ErrorAction SilentlyContinue
+# Remove-Item ".\results\evidence_verify\RAWFC\test\*.json" -Force -ErrorAction SilentlyContinue
+# Remove-Item ".\results\prediction\RAWFC\test\*.json" -Force -ErrorAction SilentlyContinue
+
+
+# ---------------------------------------------------------------------------
+# 5. Stage 1: Extract evidence for four batches of 50 RAWFC test claims
+# ---------------------------------------------------------------------------
+# These commands process indices 0-49, 50-99, 100-149, and 150-199.
+
+python evidence_extraction.py --dataset RAWFC --task test --start_index 0 --max_claims 50
+if ($LASTEXITCODE -ne 0) { throw "Evidence extraction batch 1 failed." }
+
+python evidence_extraction.py --dataset RAWFC --task test --start_index 50 --max_claims 50
+if ($LASTEXITCODE -ne 0) { throw "Evidence extraction batch 2 failed." }
+
+python evidence_extraction.py --dataset RAWFC --task test --start_index 100 --max_claims 50
+if ($LASTEXITCODE -ne 0) { throw "Evidence extraction batch 3 failed." }
+
+python evidence_extraction.py --dataset RAWFC --task test --start_index 150 --max_claims 50
+if ($LASTEXITCODE -ne 0) { throw "Evidence extraction batch 4 failed." }
+
+
+# ---------------------------------------------------------------------------
+# 6. Stage 2: Verify the extracted evidence
+# ---------------------------------------------------------------------------
+
+python evidence_verifier.py --dataset RAWFC --task test
+if ($LASTEXITCODE -ne 0) { throw "Evidence verification failed." }
+
+
+# ---------------------------------------------------------------------------
+# 7. Stage 3: Generate final predictions
+# ---------------------------------------------------------------------------
+
+python get_predition.py --dataset RAWFC --task test
+if ($LASTEXITCODE -ne 0) { throw "Prediction generation failed." }
+
+
+# ---------------------------------------------------------------------------
+# 8. Stage 4: Evaluate the generated predictions
+# ---------------------------------------------------------------------------
+
+python evaluation.py
+if ($LASTEXITCODE -ne 0) { throw "Evaluation failed." }
+
+
+# ---------------------------------------------------------------------------
+# 9. End of run
+# ---------------------------------------------------------------------------
+# Check the generated files under:
+#   results\evidence_extraction\RAWFC\test\
+#   results\evidence_verify\RAWFC\test\
+#   results\prediction\RAWFC\test\
+# Review the evaluation output and the SQLite database created/configured by
+# the project. Do not assume a stage succeeded if its command returned an error.
