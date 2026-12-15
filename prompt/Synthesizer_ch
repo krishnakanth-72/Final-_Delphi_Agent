@@ -21,3 +21,9 @@
 }
 
 无相关分歧或引用时使用空数组。disagreement_exists必须且仅在disagreement_types非空时为true。需要重新评估时设置terminate=false并提供具体指示。共同结论有充分依据时使用空disagreement_types、空指示并设置terminate=true。不得提供置信度分数。
+
+验证要求：
+- feedback、suggestion和explanation必须为非空字符串；terminate和disagreement_exists必须为布尔值。
+- 必须提供上述结构字段。disagreement_types只能包含列出的值，agents_involved和reassessment_instructions只能使用P、M或N，数组不得有重复项。
+- 每个prediction_differences项必须指定P、M或N，并使用True、Half或False。仅当三位核查员的最新预测不同时，disagreement_types才应包含PREDICTION。
+- relevant_evidence_indices只能包含证据目录中唯一的正整数索引。每条重新评估指示必须非空。

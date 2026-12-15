@@ -16,3 +16,9 @@ Return ONLY valid JSON:
 }
 
 Use only evidence indices from the supplied catalog. Include report_index only when provided for that item. Use empty arrays when appropriate. Do not include confidence scores.
+
+Evidence-reference contract:
+- supporting_evidence may contain only supplied evidence indices whose Stage-2 classification is exactly SUPPORTS.
+- refuting_evidence may contain only supplied evidence indices whose Stage-2 classification is exactly REFUTES.
+- Do not cite evidence with any other or missing classification, invent or repeat an index, or put the same index in both lists. A supplied report_index must match the evidence catalog.
+- Do not change Stage-2 classifications. You may discuss partial support, mixed evidence, source-text nuance, or disagreement with a Stage-2 classification in reasoning and limitations, but structured citations must still obey the classifications above.

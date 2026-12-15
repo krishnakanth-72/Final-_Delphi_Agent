@@ -21,11 +21,37 @@ import get_predition
 import confidence_scoring
 import adaptive_verification
 from PromptH import PromptHandler
+from config import ModelConfig
 from report_ranking import (
     evaluate_annotated_selection,
     rank_reports,
     select_reports,
 )
+
+
+class ModelConfigTests(unittest.TestCase):
+    def test_cerebras_models_use_configured_endpoint_and_key(self):
+        with patch.dict(
+            "os.environ", {"CEREBRAS_API_KEY": "test-key"}, clear=True
+        ):
+            model_config = ModelConfig()
+            for model_name in (
+                "qwen-3.8-27b",
+                "gpt-oss-120b",
+                "inkling-2-small",
+            ):
+                with self.subTest(model_name=model_name):
+                    config = model_config.get_config(model_name)
+                    self.assertEqual(
+                        config["base_url"], "https://api.cerebras.ai/v1"
+                    )
+                    self.assertEqual(config["model"], model_name)
+                    self.assertEqual(config["api_key"], "test-key")
+
+    def test_missing_cerebras_key_fails_clearly(self):
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "CEREBRAS_API_KEY"):
+                ModelConfig().get_config("qwen-3.8-27b")
 
 
 class PromptTests(unittest.TestCase):
@@ -139,6 +165,215 @@ class EvidenceExtractionTests(unittest.TestCase):
     def test_pipeline_response_failure_does_not_fabricate_evidence(self):
         with self.assertRaisesRegex(ValueError, "no JSON object"):
             evidence_extraction.extract_values("")
+
+    def test_extraction_retries_invalid_responses_with_validation_feedback(self):
+        class FakeProxy:
+            def __init__(self):
+                self.messages = []
+                self.responses = [
+                    "not JSON",
+                    '{"have_evidence": false, "evidence": "contradiction"}',
+                    '{"have_evidence": true, "evidence": "Useful evidence."}',
+                ]
+
+            def initiate_chat(self, **kwargs):
+                self.messages.append(kwargs["message"])
+                return SimpleNamespace(summary=self.responses.pop(0))
+
+        proxy = FakeProxy()
+        retry_count = []
+        result = evidence_extraction.extract_selected_report(
+            {
+                "report_index": 1,
+                "report": {"content": "Report text."},
+            },
+            "Claim text",
+            object(),
+            proxy,
+            "RAWFC",
+            retry_callback=lambda: retry_count.append(True),
+        )
+
+        self.assertEqual(len(proxy.messages), 3)
+        self.assertEqual(len(retry_count), 2)
+        self.assertIn("failed validation", proxy.messages[1])
+        self.assertIn("failed validation", proxy.messages[2])
+        self.assertEqual(result["evidence"], "Useful evidence.")
+
+    def test_extraction_stops_after_three_invalid_responses(self):
+        class FakeProxy:
+            def __init__(self):
+                self.calls = 0
+
+            def initiate_chat(self, **kwargs):
+                self.calls += 1
+                return SimpleNamespace(summary="still not JSON")
+
+        proxy = FakeProxy()
+        with self.assertRaises(
+            evidence_extraction.InvalidExtractionResponse
+        ) as raised:
+            evidence_extraction.extract_selected_report(
+                {
+                    "report_index": 1,
+                    "report": {"content": "Report text."},
+                },
+                "Claim text",
+                object(),
+                proxy,
+                "RAWFC",
+            )
+        self.assertEqual(raised.exception.attempts, 3)
+        self.assertEqual(proxy.calls, 3)
+
+    def test_interrupted_extraction_resumes_checkpoints_and_continues_claims(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_dir = root / "dataset" / "RAWFC" / "test"
+            input_dir.mkdir(parents=True)
+            claims = [
+                {
+                    "event_id": "claim-a",
+                    "claim": "Claim A",
+                    "label": "half",
+                    "reports": [
+                        {"content": f"REPORT-{index} content"}
+                        for index in range(1, 4)
+                    ],
+                },
+                {
+                    "event_id": "claim-b",
+                    "claim": "Claim B",
+                    "label": "true",
+                    "reports": [{"content": "REPORT-B content"}],
+                },
+            ]
+            for claim in claims:
+                (input_dir / f"{claim['event_id']}.json").write_text(
+                    json.dumps(claim), encoding="utf-8"
+                )
+
+            output_dir = root / "results"
+            db_path = root / "history.sqlite"
+            arguments = [
+                "evidence_extraction.py",
+                "--dataset",
+                "RAWFC",
+                "--data_dir",
+                str(root / "dataset"),
+                "--max_claims",
+                "2",
+                "--output_dir",
+                str(output_dir),
+                "--db_path",
+                str(db_path),
+            ]
+
+            class FakeProxy:
+                def __init__(self, fail_report_two=False):
+                    self.fail_report_two = fail_report_two
+                    self.messages = []
+
+                def initiate_chat(self, **kwargs):
+                    message = kwargs["message"]
+                    self.messages.append(message)
+                    if self.fail_report_two and "REPORT-2 content" in message:
+                        return SimpleNamespace(summary="not JSON")
+                    evidence = (
+                        "Evidence from REPORT-B."
+                        if "REPORT-B content" in message
+                        else "Evidence from the report."
+                    )
+                    return SimpleNamespace(
+                        summary=json.dumps({
+                            "have_evidence": "true",
+                            "evidence": evidence,
+                        })
+                    )
+
+            class FakeAgent:
+                pass
+
+            first_proxy = FakeProxy(fail_report_two=True)
+            with (
+                patch.object(sys, "argv", arguments),
+                patch(
+                    "evidence_extraction.setup_agents",
+                    return_value=(FakeAgent(), first_proxy),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                first_summary = evidence_extraction.main()
+
+            self.assertEqual(first_summary["completed"], 1)
+            self.assertEqual(first_summary["failed"], 1)
+            self.assertEqual(first_summary["retried"], 1)
+            self.assertEqual(
+                sum("REPORT-2 content" in message for message in first_proxy.messages),
+                3,
+            )
+            with database.database_connection(db_path) as connection:
+                failure_counts = (
+                    connection.execute(
+                        "SELECT COUNT(*) FROM failed_reports"
+                    ).fetchone()[0],
+                    connection.execute(
+                        "SELECT COUNT(*) FROM failed_claims"
+                    ).fetchone()[0],
+                )
+            self.assertEqual(failure_counts, (1, 1))
+
+            claim_record = database.get_claim(
+                "claim-a",
+                db_path,
+                dataset_name="RAWFC",
+                dataset_split="test",
+            )
+            prior_run_id = database.get_verification_runs(
+                claim_record["claim_id"], db_path
+            )[0]["run_id"]
+            resume_proxy = FakeProxy()
+            with (
+                patch.object(sys, "argv", arguments),
+                patch(
+                    "evidence_extraction.setup_agents",
+                    return_value=(FakeAgent(), resume_proxy),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                resumed_summary = evidence_extraction.main()
+
+            self.assertEqual(resumed_summary["resumed"], 2)
+            self.assertEqual(resumed_summary["completed"], 2)
+            self.assertEqual(resumed_summary["failed"], 0)
+            self.assertEqual(len(resume_proxy.messages), 1)
+            resumed_output = json.loads(
+                (
+                    output_dir / "RAWFC" / "test" / "claim-a.json"
+                ).read_text(encoding="utf-8")
+            )
+            self.assertEqual(resumed_output["run_id"], prior_run_id)
+            self.assertEqual(len(resumed_output["reports"]), 3)
+
+            (output_dir / "RAWFC" / "test" / "claim-a.json").unlink()
+            (output_dir / "RAWFC" / "test" / "claim-b.json").unlink()
+            with (
+                patch.object(sys, "argv", arguments),
+                patch(
+                    "evidence_extraction.setup_agents",
+                    side_effect=AssertionError("Resume must not call the LLM."),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                restored_summary = evidence_extraction.main()
+            self.assertEqual(restored_summary["resumed"], 2)
+            self.assertEqual(restored_summary["failed"], 0)
+            self.assertTrue(
+                (output_dir / "RAWFC" / "test" / "claim-a.json").is_file()
+            )
+            self.assertTrue(
+                (output_dir / "RAWFC" / "test" / "claim-b.json").is_file()
+            )
 
     def test_json_extractor_handles_braces_inside_string_values(self):
         response = (
@@ -292,6 +527,8 @@ class EvidenceExtractionTests(unittest.TestCase):
                 "bm25",
                 "--top_k",
                 "10",
+                "--experiment_id",
+                "bm25",
             ]
             with (
                 patch.object(sys, "argv", bm25_args),
@@ -313,13 +550,29 @@ class EvidenceExtractionTests(unittest.TestCase):
             self.assertEqual(selection.call_args.kwargs["top_k"], 10)
             bm25_output = json.loads(
                 (
-                    root / "output" / "RAWFC" / "test" / "claim-1.json"
+                    root
+                    / "output"
+                    / "bm25"
+                    / "RAWFC"
+                    / "test"
+                    / "claim-1.json"
                 ).read_text(encoding="utf-8")
             )
             self.assertEqual(len(bm25_output["reports"]), 6)
             self.assertTrue(
                 all(report["report_id"] for report in bm25_output["reports"])
             )
+            claim_record = database.get_claim(
+                "claim-1",
+                root / "history.sqlite",
+                dataset_name="RAWFC",
+                dataset_split="test",
+            )
+            runs = database.get_verification_runs(
+                claim_record["claim_id"], root / "history.sqlite"
+            )
+            self.assertEqual(len(runs), 2)
+            self.assertNotEqual(runs[0]["run_id"], runs[1]["run_id"])
 
     def test_top_k_fewer_empty_and_original_order_selection(self):
         reports = [
@@ -651,6 +904,139 @@ class EvidenceVerificationTests(unittest.TestCase):
             "SUPPORTS_DIFFERENT_PARTS",
         )
 
+    def test_duplicate_consistency_groups_merge_explanations(self):
+        evidence_items = [
+            {"evidence_index": 1, "evidence_text": "Source one."},
+            {"evidence_index": 2, "evidence_text": "Source two."},
+        ]
+        assessments = [
+            {
+                "evidence_index": index,
+                "relevance": "RELEVANT",
+                "classification": "SUPPORTS",
+                "scope": "FULL",
+                "explanation": f"Assessment {index}.",
+            }
+            for index in (1, 2)
+        ]
+        groups = [
+            {
+                "relationship": "CORROBORATES",
+                "evidence_indices": [1, 2],
+                "explanation": "Both sources confirm the date.",
+            },
+            {
+                "relationship": "CORROBORATES",
+                "evidence_indices": [2, 1],
+                "explanation": "Both sources confirm the location.",
+            },
+        ]
+
+        _, _, parsed_groups = evidence_verifier.parse_verification_response(
+            self.make_response(
+                assessments,
+                consistency_groups=groups,
+            ),
+            "Claim text",
+            evidence_items,
+        )
+
+        self.assertEqual(len(parsed_groups), 1)
+        self.assertEqual(parsed_groups[0]["evidence_indices"], [1, 2])
+        self.assertIn("confirm the date", parsed_groups[0]["explanation"])
+        self.assertIn("confirm the location", parsed_groups[0]["explanation"])
+
+    def test_invalid_contradiction_retries_with_validation_feedback(self):
+        evidence_items = [
+            {
+                "evidence_index": index,
+                "evidence_text": f"Source {index}.",
+                "report_index": index,
+                "evidence_ordinal": 1,
+                "evidence_key": f"{index}:1",
+            }
+            for index in (1, 2)
+        ]
+        assessments = [
+            {
+                "evidence_index": index,
+                "relevance": "RELEVANT",
+                "classification": "SUPPORTS",
+                "scope": "FULL",
+                "explanation": "The source supports the claim.",
+            }
+            for index in (1, 2)
+        ]
+        invalid = self.make_response(
+            assessments,
+            contradictions=[{
+                "evidence_indices": [1, 2],
+                "explanation": "These conflict.",
+            }],
+        )
+        valid = self.make_response(assessments)
+
+        class FakeProxy:
+            def __init__(self):
+                self.messages = []
+                self.responses = [invalid, valid]
+
+            def initiate_chat(self, **kwargs):
+                self.messages.append(kwargs["message"])
+                return SimpleNamespace(summary=self.responses.pop(0))
+
+        proxy = FakeProxy()
+        retry_count = []
+        result = evidence_verifier.verify_evidence_items(
+            "Claim text",
+            "event-1",
+            evidence_items,
+            object(),
+            proxy,
+            "RAWFC",
+            retry_callback=lambda: retry_count.append(True),
+        )
+        self.assertEqual(result["verification_attempts"], 2)
+        self.assertEqual(len(retry_count), 1)
+        self.assertIn("failed validation", proxy.messages[1])
+        self.assertIn("opposing", proxy.messages[1])
+
+    def test_verification_retries_malformed_json_at_most_three_times(self):
+        evidence_items = [{
+            "evidence_index": 1,
+            "evidence_text": "Source text.",
+            "report_index": 1,
+            "evidence_ordinal": 1,
+            "evidence_key": "1:1",
+        }]
+
+        class FakeProxy:
+            def __init__(self):
+                self.messages = []
+
+            def initiate_chat(self, **kwargs):
+                self.messages.append(kwargs["message"])
+                return SimpleNamespace(summary="{")
+
+        proxy = FakeProxy()
+        retry_count = []
+        with self.assertRaises(
+            evidence_verifier.InvalidVerificationResponse
+        ) as raised:
+            evidence_verifier.verify_evidence_items(
+                "Claim text",
+                "event-1",
+                evidence_items,
+                object(),
+                proxy,
+                "RAWFC",
+                retry_callback=lambda: retry_count.append(True),
+            )
+        self.assertEqual(raised.exception.attempts, 3)
+        self.assertEqual(len(proxy.messages), 3)
+        self.assertEqual(len(retry_count), 2)
+        self.assertIn("failed validation", proxy.messages[1])
+
     def test_structured_response_rejects_malformed_incomplete_and_invalid_data(self):
         evidence_items = [
             {
@@ -735,7 +1121,11 @@ class EvidenceVerificationTests(unittest.TestCase):
         evidence_items = evidence_verifier.collect_evidence_items(item)
         self.assertEqual(
             evidence_items,
-            [{"evidence_index": 1, "evidence_text": "Useful text"}],
+            [{
+                "evidence_index": 1,
+                "evidence_text": "Useful text",
+                "evidence_ordinal": 1,
+            }],
         )
         message, evidence_json = evidence_verifier.create_meta_message(
             item, "RAWFC", evidence_items
@@ -805,6 +1195,22 @@ class EvidenceVerificationTests(unittest.TestCase):
                 empty_output["verification_summary"]["overall_status"],
                 "no_evidence",
             )
+            (output_dir / "RAWFC" / "test" / "empty-claim.json").unlink()
+            with (
+                patch.object(sys, "argv", arguments),
+                patch(
+                    "evidence_verifier.setup_agents",
+                    side_effect=AssertionError(
+                        "A saved no-evidence result must be reused."
+                    ),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                resumed_summary = evidence_verifier.main()
+            self.assertEqual(resumed_summary["resumed"], 1)
+            self.assertTrue(
+                (output_dir / "RAWFC" / "test" / "empty-claim.json").is_file()
+            )
 
             failing_claim = {
                 **empty_claim,
@@ -829,12 +1235,124 @@ class EvidenceVerificationTests(unittest.TestCase):
                 ),
                 redirect_stdout(io.StringIO()),
             ):
-                with self.assertRaisesRegex(
-                    RuntimeError, "Evidence verification request failed"
-                ):
-                    evidence_verifier.main()
+                failure_summary = evidence_verifier.main()
+            self.assertEqual(failure_summary["failed"], 1)
+            self.assertEqual(failure_summary["completed"], 1)
             self.assertFalse(
                 (output_dir / "RAWFC" / "test" / "api-failure.json").exists()
+            )
+            with database.database_connection(root / "history.sqlite") as db:
+                failure_count = db.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM failed_claims AS f
+                    JOIN verification_runs AS r ON r.run_id = f.run_id
+                    JOIN claims AS c ON c.claim_id = r.claim_id
+                    WHERE c.source_event_id = 'api-failure'
+                      AND f.stage = 'evidence_verification'
+                    """
+                ).fetchone()[0]
+            self.assertEqual(failure_count, 1)
+
+    def test_completed_verification_restores_missing_output_without_api_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_dir = root / "input" / "RAWFC" / "test"
+            input_dir.mkdir(parents=True)
+            output_dir = root / "output"
+            source = {
+                "event_id": "verified-claim",
+                "claim": "Claim text",
+                "label": "half",
+                "reports": [{
+                    "report_index": 3,
+                    "report": "Original report.",
+                    "domain": "source.test",
+                    "link": "https://source.test/article",
+                    "evidence": "Verified source sentence.",
+                }],
+            }
+            input_file = input_dir / "verified-claim.json"
+            input_file.write_text(json.dumps(source), encoding="utf-8")
+            arguments = [
+                "evidence_verifier.py",
+                "--dataset",
+                "RAWFC",
+                "--data_dir",
+                str(root / "input"),
+                "--output_dir",
+                str(output_dir),
+                "--db_path",
+                str(root / "history.sqlite"),
+            ]
+
+            class FakeProxy:
+                def initiate_chat(self, **kwargs):
+                    return SimpleNamespace(
+                        summary=json.dumps({
+                            "claim": "Claim text",
+                            "assessments": [{
+                                "evidence_index": 1,
+                                "relevance": "RELEVANT",
+                                "classification": "SUPPORTS",
+                                "scope": "FULL",
+                                "explanation": "The source states the claim.",
+                            }],
+                            "contradictions": [],
+                            "consistency_groups": [],
+                        })
+                    )
+
+            with (
+                patch.object(sys, "argv", arguments),
+                patch(
+                    "evidence_verifier.setup_agents",
+                    return_value=(object(), FakeProxy()),
+                ) as setup_agents,
+                redirect_stdout(io.StringIO()),
+            ):
+                initial_summary = evidence_verifier.main()
+            setup_agents.assert_called_once()
+            self.assertEqual(initial_summary["completed"], 1)
+            output_file = (
+                output_dir / "RAWFC" / "test" / "verified-claim.json"
+            )
+            run_id = json.loads(
+                output_file.read_text(encoding="utf-8")
+            )["run_id"]
+            database.update_run_status(
+                run_id,
+                "failed",
+                db_path=root / "history.sqlite",
+                error_summary="Simulated interruption after DB checkpoint.",
+            )
+            output_file.unlink()
+
+            with (
+                patch.object(sys, "argv", arguments),
+                patch(
+                    "evidence_verifier.setup_agents",
+                    side_effect=AssertionError(
+                        "A saved verification must not call the LLM again."
+                    ),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                resumed_summary = evidence_verifier.main()
+            restored = json.loads(output_file.read_text(encoding="utf-8"))
+            self.assertEqual(resumed_summary["resumed"], 1)
+            self.assertEqual(resumed_summary["completed"], 1)
+            self.assertEqual(
+                restored["evidence_assessments"][0]["evidence_key"],
+                "3:1",
+            )
+            self.assertEqual(
+                restored["evidence_assessments"][0]["explanation"],
+                "The source states the claim.",
+            )
+            self.assertEqual(
+                database.get_run_status(run_id, root / "history.sqlite"),
+                "verification_complete",
             )
 
     def test_valid_response_requires_matching_claim_and_string_list(self):
@@ -1027,13 +1545,126 @@ class FactCheckingTests(unittest.TestCase):
                         json.dumps(response), self.claim, catalog, "P"
                     )
 
+    def test_mixed_evidence_reasoning_keeps_citations_classification_specific(self):
+        catalog = [
+            {
+                "evidence_index": 1,
+                "report_index": 2,
+                "classification": "SUPPORTS",
+            },
+            {
+                "evidence_index": 2,
+                "report_index": 3,
+                "classification": "REFUTES",
+            },
+        ]
+        response = {
+            "agent": "P",
+            "claim": self.claim,
+            "prediction": "Half",
+            "supporting_evidence": [{
+                "evidence_index": 1,
+                "reason": "This source supports one detail.",
+            }],
+            "refuting_evidence": [{
+                "evidence_index": 2,
+                "reason": "This source contradicts another detail.",
+            }],
+            "reasoning": (
+                "The evidence is mixed: one source supports the claim and "
+                "another challenges it."
+            ),
+            "limitations": [
+                "The reports address different parts of the claim."
+            ],
+        }
+
+        parsed = get_predition.parse_agent_response(
+            json.dumps(response), self.claim, catalog, "P"
+        )
+
+        self.assertIn("evidence is mixed", parsed["reasoning"])
+        self.assertEqual(
+            [reference["evidence_index"] for reference in parsed["supporting_evidence"]],
+            [1],
+        )
+        self.assertEqual(
+            [reference["evidence_index"] for reference in parsed["refuting_evidence"]],
+            [2],
+        )
+
+    def test_prediction_validation_retries_with_specific_feedback_and_caps_at_three(self):
+        catalog = [{
+            "evidence_index": 3,
+            "classification": "REFUTES",
+        }]
+        invalid = {
+            "agent": "P",
+            "claim": self.claim,
+            "prediction": "True",
+            "supporting_evidence": [{
+                "evidence_index": 3,
+                "reason": "It supports the claim.",
+            }],
+            "refuting_evidence": [],
+            "reasoning": "The evidence supports the claim.",
+            "limitations": [],
+        }
+        valid = {
+            **invalid,
+            "supporting_evidence": [],
+            "refuting_evidence": [{
+                "evidence_index": 3,
+                "reason": "It contradicts the claim.",
+            }],
+        }
+
+        class FakeProxy:
+            def __init__(self, responses):
+                self.responses = iter(responses)
+                self.messages = []
+
+            def initiate_chat(self, recipient, **kwargs):
+                self.messages.append(kwargs["message"])
+                response = next(self.responses)
+                return SimpleNamespace(summary=json.dumps(response))
+
+        proxy = FakeProxy([invalid, valid])
+        parsed = get_predition.request_fact_checker(
+            proxy,
+            SimpleNamespace(name="Fact Checker P"),
+            "P",
+            "Initial prompt.",
+            self.claim,
+            catalog,
+        )
+        self.assertEqual(parsed["refuting_evidence"][0]["evidence_index"], 3)
+        self.assertEqual(len(proxy.messages), 2)
+        self.assertIn("Stage 2 classified it as REFUTES", proxy.messages[1])
+
+        failing_proxy = FakeProxy([{}, {}, {}])
+        with self.assertRaises(get_predition.InvalidPredictionResponse) as error:
+            get_predition.request_fact_checker(
+                failing_proxy,
+                SimpleNamespace(name="Fact Checker P"),
+                "P",
+                "Initial prompt.",
+                self.claim,
+                catalog,
+            )
+        self.assertEqual(error.exception.attempts, 3)
+        self.assertEqual(len(failing_proxy.messages), 3)
+        self.assertIn("previous response failed validation", failing_proxy.messages[1])
+
     def test_selective_reassessment_stops_after_three_rounds(self):
         class FakeProxy:
             def __init__(self):
                 self.fact_checker_calls = []
                 self.synthesizer_calls = 0
+                self.summary_methods = []
 
             def initiate_chat(self, recipient, **kwargs):
+                self.summary_methods.append(kwargs.get("summary_method"))
                 if recipient.name.startswith("Fact Checker"):
                     role = recipient.name[-1]
                     self.fact_checker_calls.append((role, kwargs["message"]))
@@ -1079,10 +1710,13 @@ class FactCheckingTests(unittest.TestCase):
             SimpleNamespace(name="Synthesizer"),
             "RAWFC",
             "Return structured agent JSON.",
-            "Return structured synthesizer JSON.",
         )
 
         self.assertEqual(proxy.synthesizer_calls, 3)
+        self.assertTrue(proxy.summary_methods)
+        self.assertTrue(
+            all(method == "last_msg" for method in proxy.summary_methods)
+        )
         self.assertEqual(
             [role for role, _ in proxy.fact_checker_calls],
             ["P", "M", "N", "P", "P"],
@@ -1174,6 +1808,130 @@ class FactCheckingTests(unittest.TestCase):
                 FailingProxy(), object(), "Fact Checker P"
             )
 
+    def test_failed_claim_is_recorded_and_later_claim_continues(self):
+        class FakeProxy:
+            def initiate_chat(self, recipient, **kwargs):
+                message = kwargs["message"]
+                if (
+                    recipient.name == "Fact Checker P"
+                    and "bad claim" in message
+                ):
+                    return SimpleNamespace(summary="not valid JSON")
+                if recipient.name.startswith("Fact Checker"):
+                    role = recipient.name[-1]
+                    response = {
+                        "agent": role,
+                        "claim": "good claim",
+                        "prediction": "Half",
+                        "supporting_evidence": [],
+                        "refuting_evidence": [],
+                        "reasoning": "The evidence is incomplete.",
+                        "limitations": ["One source is insufficient."],
+                    }
+                elif recipient.name == "Synthesizer":
+                    response = {
+                        "feedback": "The fact checkers agree.",
+                        "suggestion": "No reassessment is needed.",
+                        "terminate": True,
+                        "disagreement_exists": False,
+                        "disagreement_types": [],
+                        "agents_involved": [],
+                        "prediction_differences": [],
+                        "relevant_evidence_indices": [],
+                        "explanation": "All agents reached the same conclusion.",
+                        "reassessment_instructions": {},
+                    }
+                elif recipient.name == "Finalizer":
+                    response = {
+                        "agent": "Finalizer",
+                        "claim": "good claim",
+                        "prediction": "Half",
+                        "supporting_evidence": [],
+                        "refuting_evidence": [],
+                        "reasoning": "The claim is only partly supported.",
+                        "limitations": ["Evidence is incomplete."],
+                    }
+                else:
+                    raise AssertionError(f"Unexpected agent: {recipient.name}")
+                return SimpleNamespace(summary=json.dumps(response))
+
+        class FakeAgent:
+            def __init__(self, name):
+                self.name = name
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_dir = root / "input" / "RAWFC" / "test"
+            input_dir.mkdir(parents=True)
+            for event_id, claim_text in (
+                ("a-bad", "bad claim"),
+                ("b-good", "good claim"),
+            ):
+                (input_dir / f"{event_id}.json").write_text(
+                    json.dumps({
+                        "event_id": event_id,
+                        "claim": claim_text,
+                        "label": "half",
+                        "verified_evidence": ["A source sentence."],
+                    }),
+                    encoding="utf-8",
+                )
+            proxy = FakeProxy()
+            arguments = [
+                "get_predition.py",
+                "--dataset",
+                "RAWFC",
+                "--data_dir",
+                str(root / "input"),
+                "--output_dir",
+                str(root / "output"),
+                "--db_path",
+                str(root / "history.sqlite"),
+            ]
+            with (
+                patch.object(sys, "argv", arguments),
+                patch("get_predition.ModelConfig") as model_config,
+                patch(
+                    "get_predition.AssistantAgent",
+                    side_effect=lambda name, **_: FakeAgent(name),
+                ),
+                patch("get_predition.UserProxyAgent", return_value=proxy),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                model_config.return_value.get_config.return_value = {}
+                get_predition.main()
+
+            prediction_dir = root / "output" / "RAWFC" / "test"
+            self.assertFalse((prediction_dir / "a-bad.json").exists())
+            good_output = json.loads(
+                (prediction_dir / "b-good.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(good_output["prediction"], "half-true")
+            self.assertIn("Failed: 1", output.getvalue())
+            self.assertIn("Completed: 1", output.getvalue())
+            with database.database_connection(root / "history.sqlite") as db:
+                statuses = {
+                    row["source_event_id"]: row["run_status"]
+                    for row in db.execute(
+                        """
+                        SELECT c.source_event_id, r.run_status
+                        FROM verification_runs AS r
+                        JOIN claims AS c ON c.claim_id = r.claim_id
+                        """
+                    )
+                }
+                failure_count = db.execute(
+                    """
+                    SELECT COUNT(*) AS count
+                    FROM failed_claims AS f
+                    JOIN verification_runs AS r ON r.run_id = f.run_id
+                    JOIN claims AS c ON c.claim_id = r.claim_id
+                    WHERE c.source_event_id = 'a-bad'
+                    """
+                ).fetchone()["count"]
+            self.assertEqual(statuses, {"a-bad": "failed", "b-good": "completed"})
+            self.assertEqual(failure_count, 1)
+
     def test_mocked_rawfc_cli_pipeline_from_reports_through_evaluation(self):
         source_file = (
             Path(__file__).resolve().parents[1]
@@ -1214,6 +1972,7 @@ class FactCheckingTests(unittest.TestCase):
                 self.fact_checker_messages = []
                 self.synthesizer_calls = 0
                 self.finalizer_message = None
+                self.prediction_summary_methods = []
 
             def initiate_chat(self, recipient, **kwargs):
                 if recipient.name == "Evidence Extractor":
@@ -1248,6 +2007,9 @@ class FactCheckingTests(unittest.TestCase):
                     }
                 elif recipient.name.startswith("Fact Checker"):
                     role = recipient.name[-1]
+                    self.prediction_summary_methods.append(
+                        kwargs.get("summary_method")
+                    )
                     self.fact_checker_messages.append(
                         (recipient.name, kwargs["message"])
                     )
@@ -1270,6 +2032,9 @@ class FactCheckingTests(unittest.TestCase):
                         "limitations": ["The report covers only part of the claim."],
                     }
                 elif recipient.name == "Synthesizer":
+                    self.prediction_summary_methods.append(
+                        kwargs.get("summary_method")
+                    )
                     self.synthesizer_calls += 1
                     if self.synthesizer_calls == 1:
                         response = {
@@ -1302,6 +2067,9 @@ class FactCheckingTests(unittest.TestCase):
                             "reassessment_instructions": {},
                         }
                 elif recipient.name == "Finalizer":
+                    self.prediction_summary_methods.append(
+                        kwargs.get("summary_method")
+                    )
                     self.finalizer_message = kwargs["message"]
                     response = {
                         "agent": "Finalizer",
@@ -1465,6 +2233,12 @@ class FactCheckingTests(unittest.TestCase):
             )
             self.assertGreaterEqual(proxy.synthesizer_calls, 2)
             self.assertGreaterEqual(len(proxy.fact_checker_messages), 4)
+            self.assertTrue(
+                all(
+                    method == "last_msg"
+                    for method in proxy.prediction_summary_methods
+                )
+            )
             self.assertIn("Classification: SUPPORTS", proxy.fact_checker_messages[0][1])
             self.assertIn(
                 extracted["reports"][0]["link"],
@@ -1478,17 +2252,116 @@ class FactCheckingTests(unittest.TestCase):
                 "Do not select a verdict by majority vote.",
                 proxy.finalizer_message,
             )
+            prediction_file = (
+                root
+                / "results"
+                / "prediction"
+                / "RAWFC"
+                / "test"
+                / "60584.json"
+            )
             prediction_output = json.loads(
-                (
-                    root
-                    / "results"
-                    / "prediction"
-                    / "RAWFC"
-                    / "test"
-                    / "60584.json"
-                ).read_text(encoding="utf-8")
+                prediction_file.read_text(encoding="utf-8")
             )
             self.assertEqual(prediction_output["run_id"], extracted["run_id"])
+            prediction_file.unlink()
+
+            class NoCallProxy:
+                def initiate_chat(self, *args, **kwargs):
+                    raise AssertionError(
+                        "A completed prediction must resume without an LLM call."
+                    )
+
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "get_predition.py",
+                        "--dataset",
+                        "RAWFC",
+                        "--data_dir",
+                        str(root / "results" / "evidence_verify"),
+                        "--output_dir",
+                        str(root / "results" / "prediction"),
+                        "--adaptive_verification",
+                        "--report_data_dir",
+                        str(root / "dataset"),
+                        "--db_path",
+                        str(root / "history.sqlite"),
+                    ],
+                ),
+                patch("get_predition.ModelConfig") as model_config,
+                patch(
+                    "get_predition.AssistantAgent",
+                    side_effect=lambda name, **_: FakeAgent(name),
+                ),
+                patch(
+                    "get_predition.UserProxyAgent",
+                    return_value=NoCallProxy(),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                model_config.return_value.get_config.return_value = {}
+                get_predition.main()
+
+            restored_prediction = json.loads(
+                prediction_file.read_text(encoding="utf-8")
+            )
+            self.assertEqual(restored_prediction, prediction_output)
+            with database.database_connection(root / "history.sqlite") as db:
+                db.execute(
+                    "DELETE FROM prediction_outputs WHERE run_id = ?",
+                    (extracted["run_id"],),
+                )
+            prediction_file.unlink()
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "get_predition.py",
+                        "--dataset",
+                        "RAWFC",
+                        "--data_dir",
+                        str(root / "results" / "evidence_verify"),
+                        "--output_dir",
+                        str(root / "results" / "prediction"),
+                        "--adaptive_verification",
+                        "--report_data_dir",
+                        str(root / "dataset"),
+                        "--db_path",
+                        str(root / "history.sqlite"),
+                    ],
+                ),
+                patch("get_predition.ModelConfig") as model_config,
+                patch(
+                    "get_predition.AssistantAgent",
+                    side_effect=lambda name, **_: FakeAgent(name),
+                ),
+                patch(
+                    "get_predition.UserProxyAgent",
+                    return_value=NoCallProxy(),
+                ),
+                redirect_stdout(io.StringIO()) as legacy_resume_output,
+            ):
+                model_config.return_value.get_config.return_value = {}
+                get_predition.main()
+            self.assertTrue(
+                prediction_file.exists(),
+                legacy_resume_output.getvalue(),
+            )
+            reconstructed_prediction = json.loads(
+                prediction_file.read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                reconstructed_prediction["prediction"],
+                prediction_output["prediction"],
+            )
+            self.assertEqual(
+                reconstructed_prediction["finalizer_response"],
+                prediction_output["finalizer_response"],
+            )
             history = database.get_complete_verification_history(
                 extracted["run_id"], root / "history.sqlite"
             )

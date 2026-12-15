@@ -14,11 +14,17 @@ Follow these steps:
 
 6. **Handle Missing Evidence:** If the report contains no information relevant to the claim, return `have_evidence` as `false` and an empty evidence string.
 
-7. **Return Valid JSON:** Return only a valid JSON object using this structure:
+7. **Return Valid JSON:** Return only a valid JSON object using exactly these
+two fields, with no Markdown or surrounding text:
 
 {
-  "have_evidence": "true/false",
+  "have_evidence": "true",
   "evidence": "Extracted relevant evidence"
 }
+
+`have_evidence` must be the boolean `true`/`false` or the string `"true"`/
+`"false"`. When true, `evidence` must be a non-empty string or a list of
+non-empty strings. When false, `evidence` must be an empty string or empty
+list. Do not mark evidence as absent while returning evidence text.
 
 Important: Your task is only to extract potential evidence. Do not determine the truthfulness of the claim or produce a final verdict.

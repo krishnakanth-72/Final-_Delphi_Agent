@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -12,7 +13,7 @@ from pathlib import Path
 DEFAULT_DATABASE_PATH = (
     Path(__file__).resolve().parent / "database" / "delphi_agent.db"
 )
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 _PREDICTIONS = {"true": "True", "half": "Half", "half-true": "Half",
                 "halftrue": "Half", "false": "False"}
 _RELEVANCE = {"RELEVANT", "IRRELEVANT", "UNCERTAIN"}
@@ -77,6 +78,7 @@ _SCHEMA_STATEMENTS = (
         selection_strategy TEXT,
         relevance_score REAL,
         extraction_status TEXT NOT NULL DEFAULT 'unknown',
+        report_payload_json TEXT,
         selected_at TEXT NOT NULL,
         PRIMARY KEY(run_id, report_id, adaptive_round)
     )
@@ -236,6 +238,34 @@ _SCHEMA_STATEMENTS = (
         UNIQUE(run_id, adaptive_round)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS failed_reports (
+        failure_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL REFERENCES verification_runs(run_id),
+        report_index INTEGER NOT NULL CHECK (report_index > 0),
+        attempt_count INTEGER NOT NULL CHECK (attempt_count > 0),
+        error_type TEXT NOT NULL,
+        error_summary TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS failed_claims (
+        failure_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL REFERENCES verification_runs(run_id),
+        stage TEXT NOT NULL,
+        error_type TEXT NOT NULL,
+        error_summary TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS prediction_outputs (
+        run_id TEXT PRIMARY KEY REFERENCES verification_runs(run_id),
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
 )
 
 _INDEX_STATEMENTS = (
@@ -246,6 +276,8 @@ _INDEX_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_verification_run ON verification_results(run_id, adaptive_round)",
     "CREATE INDEX IF NOT EXISTS idx_agents_run ON agent_responses(run_id, adaptive_round, response_round)",
     "CREATE INDEX IF NOT EXISTS idx_final_predictions_run ON final_predictions(run_id, adaptive_round)",
+    "CREATE INDEX IF NOT EXISTS idx_failed_reports_run ON failed_reports(run_id, report_index)",
+    "CREATE INDEX IF NOT EXISTS idx_failed_claims_run ON failed_claims(run_id, stage)",
 )
 
 _REQUIRED_TABLES = {
@@ -262,7 +294,31 @@ _REQUIRED_TABLES = {
     "final_predictions",
     "confidence_scores",
     "adaptive_history",
+    "failed_reports",
+    "failed_claims",
+    "prediction_outputs",
 }
+_LEGACY_REQUIRED_TABLES = _REQUIRED_TABLES - {
+    "failed_reports",
+    "failed_claims",
+    "prediction_outputs",
+}
+
+
+def validate_experiment_id(experiment_id):
+    """Validate an optional isolated experiment directory/name."""
+    if experiment_id is None:
+        return None
+    if (
+        not isinstance(experiment_id, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", experiment_id)
+        or experiment_id in {".", ".."}
+    ):
+        raise ValueError(
+            "experiment_id must be 1-64 letters, numbers, dots, underscores, "
+            "or hyphens, and must start with a letter or number."
+        )
+    return experiment_id
 
 
 def _now():
@@ -332,8 +388,12 @@ def initialize_database(db_path=None, timeout=5.0):
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
-        app_tables = existing_tables & _REQUIRED_TABLES
-        if version == 0 and app_tables and app_tables != _REQUIRED_TABLES:
+        app_tables = existing_tables & _LEGACY_REQUIRED_TABLES
+        if (
+            version == 0
+            and app_tables
+            and app_tables != _LEGACY_REQUIRED_TABLES
+        ):
             raise RuntimeError(
                 "Unversioned Delphi Agent database has an incomplete schema; "
                 "preserving it and refusing an automatic migration."
@@ -345,6 +405,40 @@ def initialize_database(db_path=None, timeout=5.0):
                 connection.execute(statement)
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         elif version == 0:
+            columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(run_reports)"
+                )
+            }
+            if "report_payload_json" not in columns:
+                connection.execute(
+                    "ALTER TABLE run_reports ADD COLUMN report_payload_json TEXT"
+                )
+            for statement in _SCHEMA_STATEMENTS[-3:]:
+                connection.execute(statement)
+            for statement in _INDEX_STATEMENTS[-2:]:
+                connection.execute(statement)
+            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        elif version == 1:
+            columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(run_reports)"
+                )
+            }
+            if "report_payload_json" not in columns:
+                connection.execute(
+                    "ALTER TABLE run_reports ADD COLUMN report_payload_json TEXT"
+                )
+            for statement in _SCHEMA_STATEMENTS[-3:]:
+                connection.execute(statement)
+            for statement in _INDEX_STATEMENTS[-2:]:
+                connection.execute(statement)
+            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        elif version == 2:
+            for statement in _SCHEMA_STATEMENTS[-1:]:
+                connection.execute(statement)
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         elif version != SCHEMA_VERSION:
             raise RuntimeError(
@@ -459,6 +553,106 @@ def register_claim_and_run(
     return {"claim_id": claim_id, "run_id": run_id}
 
 
+def get_or_resume_claim_run(
+    source_event_id,
+    claim_text,
+    ground_truth_label,
+    dataset_name,
+    dataset_split,
+    configuration=None,
+    preferred_run_id=None,
+    allow_new_run=False,
+    adaptive_verification_enabled=False,
+    db_path=None,
+):
+    """Reuse a compatible claim run or create an isolated new run."""
+    requested = configuration or {}
+    with database_connection(db_path) as connection:
+        claim_id = _claim_row(
+            connection,
+            source_event_id,
+            claim_text,
+            dataset_name,
+            dataset_split,
+            ground_truth_label,
+        )
+        runs = connection.execute(
+            """
+            SELECT run_id, run_status, configuration_json
+            FROM verification_runs
+            WHERE claim_id = ?
+            ORDER BY started_at DESC, run_id DESC
+            """,
+            (claim_id,),
+        ).fetchall()
+
+        def compatible(row):
+            stored = json.loads(row["configuration_json"])
+            return all(stored.get(key) == value for key, value in requested.items())
+
+        if preferred_run_id is not None:
+            preferred = next(
+                (row for row in runs if row["run_id"] == preferred_run_id),
+                None,
+            )
+            if preferred is None or not compatible(preferred):
+                raise ValueError(
+                    "Existing output run does not match the requested "
+                    "experiment configuration."
+                )
+            selected = preferred
+        else:
+            selected = next((row for row in runs if compatible(row)), None)
+
+        if selected is not None:
+            return {
+                "claim_id": claim_id,
+                "run_id": selected["run_id"],
+                "run_status": selected["run_status"],
+                "resumed": True,
+            }
+
+        experiment_id = requested.get("experiment_id")
+        if experiment_id is not None and any(
+            json.loads(row["configuration_json"]).get("experiment_id")
+            == experiment_id
+            for row in runs
+        ):
+            raise ValueError(
+                f"Experiment ID {experiment_id!r} already exists with a "
+                "different configuration. Use a new experiment ID."
+            )
+        if runs and not allow_new_run:
+            raise ValueError(
+                "A run already exists for this claim with a different "
+                "configuration. Supply a new --experiment_id and separate "
+                "output directory to start an experiment."
+            )
+
+        run_id = str(uuid.uuid4())
+        connection.execute(
+            """
+            INSERT INTO verification_runs (
+                run_id, claim_id, run_status,
+                adaptive_verification_enabled, started_at, configuration_json
+            ) VALUES (?, ?, 'running', ?, ?, ?)
+            """,
+            (
+                run_id,
+                claim_id,
+                int(bool(adaptive_verification_enabled)),
+                _now(),
+                _json(requested),
+            ),
+        )
+    return {
+        "claim_id": claim_id,
+        "run_id": run_id,
+        "run_status": "running",
+        "resumed": False,
+    }
+
+
 def ensure_claim_run(
     source_event_id,
     claim_text,
@@ -534,14 +728,49 @@ def update_run_status(run_id, status, db_path=None, error_summary=None):
             """
             UPDATE verification_runs
             SET run_status = ?,
-                completed_at = COALESCE(?, completed_at),
-                error_summary = ?
+                completed_at = CASE
+                    WHEN ? = 'running' THEN NULL
+                    ELSE COALESCE(?, completed_at)
+                END,
+                error_summary = CASE
+                    WHEN ? = 'running' THEN NULL
+                    ELSE ?
+                END
             WHERE run_id = ?
             """,
-            (status, completed_at, error_summary, run_id),
+            (
+                status,
+                status,
+                completed_at,
+                status,
+                error_summary,
+                run_id,
+            ),
         )
         if cursor.rowcount != 1:
             raise KeyError(f"Unknown verification run ID: {run_id}")
+
+
+def get_run_status(run_id, db_path=None):
+    with database_connection(db_path) as connection:
+        row = connection.execute(
+            "SELECT run_status FROM verification_runs WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown verification run ID: {run_id}")
+        return row["run_status"]
+
+
+def get_run_configuration(run_id, db_path=None):
+    with database_connection(db_path) as connection:
+        row = connection.execute(
+            "SELECT configuration_json FROM verification_runs WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown verification run ID: {run_id}")
+        return json.loads(row["configuration_json"])
 
 
 def _run_claim(connection, run_id):
@@ -624,11 +853,75 @@ def _evidence_texts(report_result):
     return evidence
 
 
+def record_failed_report(
+    run_id,
+    report_index,
+    attempt_count,
+    error_type,
+    error_summary,
+    db_path=None,
+):
+    if (
+        not isinstance(report_index, int)
+        or isinstance(report_index, bool)
+        or report_index <= 0
+    ):
+        raise ValueError("Failed report index must be a positive integer.")
+    if (
+        not isinstance(attempt_count, int)
+        or isinstance(attempt_count, bool)
+        or attempt_count <= 0
+    ):
+        raise ValueError("Failed report attempt count must be positive.")
+    if not isinstance(error_type, str) or not error_type.strip():
+        raise ValueError("Failed report error type is required.")
+    if not isinstance(error_summary, str) or not error_summary.strip():
+        raise ValueError("Failed report error summary is required.")
+    with database_connection(db_path) as connection:
+        _run_claim(connection, run_id)
+        connection.execute(
+            """
+            INSERT INTO failed_reports (
+                run_id, report_index, attempt_count, error_type,
+                error_summary, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                report_index,
+                attempt_count,
+                error_type,
+                error_summary,
+                _now(),
+            ),
+        )
+
+
+def record_failed_claim(run_id, stage, error_type, error_summary, db_path=None):
+    if not isinstance(stage, str) or not stage.strip():
+        raise ValueError("Failed claim stage is required.")
+    if not isinstance(error_type, str) or not error_type.strip():
+        raise ValueError("Failed claim error type is required.")
+    if not isinstance(error_summary, str) or not error_summary.strip():
+        raise ValueError("Failed claim error summary is required.")
+    with database_connection(db_path) as connection:
+        _run_claim(connection, run_id)
+        connection.execute(
+            """
+            INSERT INTO failed_claims (
+                run_id, stage, error_type, error_summary, created_at
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (run_id, stage, error_type, error_summary, _now()),
+        )
+
+
 def store_extraction_stage(
     run_id,
     report_results,
     selection_strategy="first",
     adaptive_round=0,
+    complete=True,
     db_path=None,
 ):
     """Persist selected report provenance and extracted evidence atomically."""
@@ -653,8 +946,9 @@ def store_extraction_stage(
                 """
                 INSERT INTO run_reports (
                     run_id, report_id, adaptive_round, selection_strategy,
-                    relevance_score, extraction_status, selected_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    relevance_score, extraction_status, report_payload_json,
+                    selected_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id, report_id, adaptive_round) DO NOTHING
                 """,
                 (
@@ -664,9 +958,36 @@ def store_extraction_stage(
                     selection_strategy,
                     relevance_score,
                     status,
+                    _json(report_result),
                     _now(),
                 ),
             )
+            stored_payload = connection.execute(
+                """
+                SELECT report_payload_json FROM run_reports
+                WHERE run_id = ? AND report_id = ? AND adaptive_round = ?
+                """,
+                (run_id, report_id, adaptive_round),
+            ).fetchone()["report_payload_json"]
+            serialized_payload = _json(report_result)
+            if stored_payload is None:
+                connection.execute(
+                    """
+                    UPDATE run_reports SET report_payload_json = ?
+                    WHERE run_id = ? AND report_id = ? AND adaptive_round = ?
+                    """,
+                    (
+                        serialized_payload,
+                        run_id,
+                        report_id,
+                        adaptive_round,
+                    ),
+                )
+            elif stored_payload != serialized_payload:
+                raise ValueError(
+                    f"Report {report_index} conflicts with its existing "
+                    "run checkpoint."
+                )
             evidence_texts = _evidence_texts(report_result)
             for ordinal, evidence_text in enumerate(evidence_texts, start=1):
                 existing = connection.execute(
@@ -715,14 +1036,18 @@ def store_extraction_stage(
                 "source_domain": source.get("domain"),
                 "source_link": source.get("link"),
             })
-        connection.execute(
-            """
-            UPDATE verification_runs
-            SET run_status = 'extraction_complete'
-            WHERE run_id = ? AND run_status NOT IN ('completed', 'failed')
-            """,
-            (run_id,),
-        )
+        if complete:
+            connection.execute(
+                """
+                UPDATE verification_runs
+                SET run_status = 'extraction_complete'
+                WHERE run_id = ?
+                  AND run_status IN (
+                      'created', 'running', 'extraction_complete'
+                  )
+                """,
+                (run_id,),
+            )
     return stored
 
 
@@ -739,9 +1064,10 @@ def _validate_adaptive_round(adaptive_round):
 
 def _evidence_record_for_assessment(connection, run_id, evidence_item,
                                     adaptive_round):
-    """Find evidence only within the requested run, report and adaptive round."""
+    """Resolve evidence by stable report/ordinal identity when available."""
     adaptive_round = _validate_adaptive_round(adaptive_round)
     report_index = evidence_item.get("report_index")
+    evidence_ordinal = evidence_item.get("evidence_ordinal")
     evidence_text = evidence_item.get("evidence_text")
     if (
         not isinstance(report_index, int)
@@ -755,9 +1081,41 @@ def _evidence_record_for_assessment(connection, run_id, evidence_item,
             "and non-empty evidence text."
         )
 
+    if evidence_ordinal is not None:
+        if (
+            not isinstance(evidence_ordinal, int)
+            or isinstance(evidence_ordinal, bool)
+            or evidence_ordinal <= 0
+        ):
+            raise ValueError("Evidence ordinal must be a positive integer.")
+        row = connection.execute(
+            """
+            SELECT e.evidence_id, e.evidence_text, e.evidence_ordinal
+            FROM evidence AS e
+            JOIN reports AS rp ON rp.report_id = e.report_id
+            WHERE e.run_id = ?
+              AND rp.original_report_index = ?
+              AND e.adaptive_round = ?
+              AND e.evidence_ordinal = ?
+            """,
+            (run_id, report_index, adaptive_round, evidence_ordinal),
+        ).fetchone()
+        if row is None:
+            raise ValueError(
+                f"Evidence identity report={report_index}, "
+                f"ordinal={evidence_ordinal} was not stored before "
+                f"verification cycle {adaptive_round}."
+            )
+        if row["evidence_text"] != evidence_text:
+            raise ValueError(
+                f"Evidence identity report={report_index}, "
+                f"ordinal={evidence_ordinal} has conflicting text."
+            )
+        return row["evidence_id"]
+
     rows = connection.execute(
         """
-        SELECT e.evidence_id, e.evidence_text, rp.original_report_index
+        SELECT e.evidence_id, e.evidence_text
         FROM evidence AS e
         JOIN reports AS rp ON rp.report_id = e.report_id
         WHERE e.run_id = ?
@@ -767,11 +1125,18 @@ def _evidence_record_for_assessment(connection, run_id, evidence_item,
         """,
         (run_id, report_index, adaptive_round),
     ).fetchall()
-
     normalized = " ".join(evidence_text.split()).casefold()
-    for row in rows:
-        if " ".join(row["evidence_text"].split()).casefold() == normalized:
-            return row["evidence_id"]
+    matches = [
+        row for row in rows
+        if " ".join(row["evidence_text"].split()).casefold() == normalized
+    ]
+    if len(matches) == 1:
+        return matches[0]["evidence_id"]
+    if len(matches) > 1:
+        raise ValueError(
+            f"Evidence text is ambiguous for report index {report_index}; "
+            "include evidence_ordinal."
+        )
 
     raise ValueError(
         f"Evidence for report index {report_index} was not stored before "
@@ -870,6 +1235,18 @@ def store_verification_stage(
                     ),
                     "created_at": _now(),
                 },
+            )
+        assessment_indexes = [
+            assessment.get("evidence_index")
+            for assessment in assessments
+            if isinstance(assessment, dict)
+        ]
+        if (
+            len(assessment_indexes) != len(set(assessment_indexes))
+            or set(by_index) != set(assessment_indexes)
+        ):
+            raise ValueError(
+                "Verification must assess every supplied evidence item exactly once."
             )
         _insert_or_validate(
             connection,
@@ -975,6 +1352,130 @@ def get_reports_for_run(run_id, db_path=None):
             """,
             (run_id,),
         )
+
+
+def get_extraction_results_for_run(run_id, db_path=None, adaptive_round=0):
+    """Return report checkpoints and their stable, ordered evidence records."""
+    adaptive_round = _validate_adaptive_round(adaptive_round)
+    with database_connection(db_path) as connection:
+        reports = _get_row(
+            connection,
+            """
+            SELECT rp.*, rr.adaptive_round, rr.selection_strategy,
+                   rr.relevance_score, rr.extraction_status,
+                   rr.report_payload_json, rr.selected_at
+            FROM run_reports AS rr
+            JOIN reports AS rp ON rp.report_id = rr.report_id
+            WHERE rr.run_id = ? AND rr.adaptive_round = ?
+            ORDER BY rp.original_report_index
+            """,
+            (run_id, adaptive_round),
+        )
+        for report in reports:
+            payload = report.pop("report_payload_json")
+            report["report_payload"] = json.loads(payload) if payload else None
+            report["evidence_records"] = _get_row(
+                connection,
+                """
+                SELECT evidence_id, evidence_ordinal, evidence_text,
+                       extraction_status
+                FROM evidence
+                WHERE run_id = ? AND report_id = ? AND adaptive_round = ?
+                ORDER BY evidence_ordinal
+                """,
+                (run_id, report["report_id"], adaptive_round),
+            )
+        return reports
+
+
+def get_verification_stage(run_id, db_path=None, adaptive_round=0):
+    """Return a complete saved verification stage or None if absent."""
+    adaptive_round = _validate_adaptive_round(adaptive_round)
+    with database_connection(db_path) as connection:
+        batch = connection.execute(
+            """
+            SELECT * FROM verification_batches
+            WHERE run_id = ? AND adaptive_round = ?
+            """,
+            (run_id, adaptive_round),
+        ).fetchone()
+        if batch is None:
+            return None
+
+        evidence_rows = _get_row(
+            connection,
+            """
+            SELECT e.evidence_id, e.evidence_ordinal, e.evidence_text,
+                   e.extraction_status, rp.original_report_index,
+                   rp.source_link, rp.source_domain
+            FROM evidence AS e
+            JOIN reports AS rp ON rp.report_id = e.report_id
+            WHERE e.run_id = ? AND e.adaptive_round = ?
+            ORDER BY rp.original_report_index, e.evidence_ordinal
+            """,
+            (run_id, adaptive_round),
+        )
+        assessments = _get_row(
+            connection,
+            """
+            SELECT vr.*, e.evidence_ordinal, e.evidence_text,
+                   rp.original_report_index, rp.source_link, rp.source_domain
+            FROM verification_results AS vr
+            JOIN evidence AS e ON e.evidence_id = vr.evidence_id
+            JOIN reports AS rp ON rp.report_id = e.report_id
+            WHERE vr.run_id = ? AND vr.adaptive_round = ?
+            ORDER BY vr.evidence_index
+            """,
+            (run_id, adaptive_round),
+        )
+        expected_count = sum(
+            row["extraction_status"] == "success" for row in evidence_rows
+        )
+        if len(assessments) != expected_count:
+            raise RuntimeError(
+                f"Saved verification for run {run_id} is incomplete: "
+                f"{len(assessments)} assessments for {expected_count} evidence items."
+            )
+
+        for assessment in assessments:
+            report_index = assessment.pop("original_report_index")
+            assessment["report_index"] = report_index
+            assessment["evidence_key"] = (
+                f"{report_index}:{assessment['evidence_ordinal']}"
+            )
+        decoded_batch = dict(batch)
+        _decode_json_fields(
+            [decoded_batch],
+            (
+                "summary_json",
+                "contradictions_json",
+                "consistency_groups_json",
+            ),
+        )
+        return {
+            "verification_status": decoded_batch["verification_status"],
+            "verification_summary": decoded_batch["summary"],
+            "contradictions": decoded_batch["contradictions"],
+            "consistency_groups": decoded_batch["consistency_groups"],
+            "evidence_assessments": assessments,
+            "evidence_identities": [
+                {
+                    "evidence_key": (
+                        f"{row['original_report_index']}:{row['evidence_ordinal']}"
+                    ),
+                    "report_index": row["original_report_index"],
+                    "evidence_ordinal": row["evidence_ordinal"],
+                    "evidence_text": row["evidence_text"],
+                }
+                for row in evidence_rows
+                if row["extraction_status"] == "success"
+            ],
+            "verified_evidence": [
+                row["evidence_text"]
+                for row in evidence_rows
+                if row["extraction_status"] == "success"
+            ],
+        }
 
 
 def get_verification_runs(claim_id, db_path=None):
@@ -1289,7 +1790,13 @@ def _insert_agent_response(connection, run_id, cycle, response_round,
     )
 
 
-def store_prediction_stage(run_id, prediction_data, complete=False, db_path=None):
+def store_prediction_stage(
+    run_id,
+    prediction_data,
+    complete=False,
+    db_path=None,
+    output_payload=None,
+):
     """Persist agent, synthesizer, reassessment, final and scoring history."""
     if not isinstance(prediction_data, dict):
         raise ValueError("Prediction output must be a JSON object.")
@@ -1516,6 +2023,23 @@ def store_prediction_stage(run_id, prediction_data, complete=False, db_path=None
             )
 
         if complete:
+            completed_payload = (
+                prediction_data if output_payload is None else output_payload
+            )
+            if not isinstance(completed_payload, dict):
+                raise ValueError(
+                    "Completed prediction output must be a JSON object."
+                )
+            _insert_or_validate(
+                connection,
+                "prediction_outputs",
+                ("run_id",),
+                {
+                    "run_id": run_id,
+                    "payload_json": _json(completed_payload),
+                    "created_at": _now(),
+                },
+            )
             connection.execute(
                 """
                 UPDATE verification_runs
@@ -1524,6 +2048,19 @@ def store_prediction_stage(run_id, prediction_data, complete=False, db_path=None
                 """,
                 (_now(), run_id),
             )
+
+
+def get_prediction_output(run_id, db_path=None):
+    """Return the immutable completed prediction JSON checkpoint, if present."""
+    with database_connection(db_path) as connection:
+        row = connection.execute(
+            """
+            SELECT payload_json FROM prediction_outputs
+            WHERE run_id = ?
+            """,
+            (run_id,),
+        ).fetchone()
+        return json.loads(row["payload_json"]) if row else None
 
 
 def get_complete_verification_history(run_id, db_path=None):

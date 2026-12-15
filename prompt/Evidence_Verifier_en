@@ -46,3 +46,29 @@ Return ONLY valid JSON with exactly these top-level fields:
   ]
 }
 Use empty arrays when there are no assessments, contradictions, or consistency groups. CORROBORATES groups must contain items with the same SUPPORTS or REFUTES classification. SUPPORTS_DIFFERENT_PARTS groups must contain only PARTIAL SUPPORTS items.
+
+Contradiction rules:
+1. Both evidence items must be classified as RELEVANT.
+2. One evidence item must be classified as SUPPORTS and the other as REFUTES.
+3. Do not create contradiction pairs between evidence items with the same classification.
+4. Opposing classifications alone are insufficient; the evidence must directly conflict.
+5. If no qualifying contradictions exist, return an empty contradictions array.
+6. Every contradiction needs two different supplied indices, both RELEVANT,
+   with one SUPPORTS and one REFUTES classification. Repeated unordered pairs
+   are invalid.
+
+Consistency group rules:
+1. Every consistency group must be unique based on its relationship and evidence indices.
+2. Never return multiple groups containing the same relationship and the same set of evidence indices, even if their explanations differ.
+3. If the same evidence items corroborate multiple facts, combine those facts into a single explanation.
+4. The order of evidence indices does not make a group unique.
+5. Return an empty consistency_groups array if no qualifying groups exist.
+6. Every assessment must have a non-empty explanation and exactly one
+   assessment must be returned for every supplied evidence_index. Do not omit
+   or repeat an index.
+7. An assessment with IRRELEVANT or UNCERTAIN relevance cannot be SUPPORTS or
+   REFUTES. Use only the enumerated relevance, classification, and scope labels.
+8. Each group needs at least two distinct supplied indices and a non-empty
+   explanation. CORROBORATES groups must contain only RELEVANT items sharing
+   the same SUPPORTS or REFUTES classification. SUPPORTS_DIFFERENT_PARTS
+   groups must contain only RELEVANT, PARTIAL SUPPORTS items.

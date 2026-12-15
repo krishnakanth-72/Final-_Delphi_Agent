@@ -35,10 +35,10 @@ if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
 # Replace the placeholder with your real key. Do not commit the key to Git
 # or save it in this text file.
 
-$env:CODECRAFT_API_KEY = "YOUR_REAL_API_KEY"
-if ([string]::IsNullOrWhiteSpace($env:CODECRAFT_API_KEY) -or
-    $env:CODECRAFT_API_KEY -eq "YOUR_REAL_API_KEY") {
-    throw "Set a real CODECRAFT_API_KEY before running the pipeline."
+$env:CEREBRAS_API_KEY = "YOUR_REAL_API_KEY"
+if ([string]::IsNullOrWhiteSpace($env:CEREBRAS_API_KEY) -or
+    $env:CEREBRAS_API_KEY -eq "YOUR_REAL_API_KEY") {
+    throw "Set a real CEREBRAS_API_KEY before running the pipeline."
 }
 
 

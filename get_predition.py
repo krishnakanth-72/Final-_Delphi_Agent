@@ -11,7 +11,14 @@ from config import ModelConfig
 from database import (
     DEFAULT_DATABASE_PATH,
     ensure_claim_run,
+    get_agent_responses,
+    get_confidence_scores,
+    get_final_predictions,
+    get_prediction_output,
+    get_run_status,
+    get_or_resume_claim_run,
     initialize_database,
+    record_failed_claim,
     store_extraction_stage,
     store_prediction_stage,
     store_verification_stage,
@@ -41,8 +48,11 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 MAX_PREDICTION_ROUNDS = 3
+MAX_PREDICTION_RESPONSE_ATTEMPTS = 3
 _ACTIVE_DATABASE_RUN_ID = None
 _ACTIVE_DATABASE_PATH = DEFAULT_DATABASE_PATH
+_CURRENT_PREDICTION_EVENT_ID = None
+_RETRIED_PREDICTION_CLAIMS = set()
 
 
 # ============================================================
@@ -174,18 +184,19 @@ def save_data_to_json(data, output_file):
         exist_ok=True
     )
 
-    with open(
-        output_file,
-        "w",
-        encoding="utf-8"
-    ) as file:
-
-        json.dump(
-            data,
-            file,
-            ensure_ascii=False,
-            indent=4
-        )
+    temporary_file = output_file.with_name(
+        f".{output_file.name}.{os.getpid()}.tmp"
+    )
+    try:
+        with open(temporary_file, "w", encoding="utf-8") as file:
+            json.dump(data, file, ensure_ascii=False, indent=4)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary_file, output_file)
+    except Exception:
+        if temporary_file.exists():
+            temporary_file.unlink()
+        raise
 
     print("Save completed\n")
 
@@ -391,14 +402,11 @@ def parse_agent_response(
                     f"{expected_role} cited an incorrect report_index for "
                     f"evidence_index {index}."
                 )
-            if catalog_item.get("classification") not in (
-                None,
-                expected_classification,
-            ):
+            if catalog_item.get("classification") != expected_classification:
                 raise ValueError(
                     f"{expected_role} cited evidence_index {index} as "
-                    f"{expected_classification} contrary to its verified "
-                    "classification."
+                    f"{expected_classification}, but Stage 2 classified it "
+                    f"as {catalog_item.get('classification', 'UNKNOWN')}."
                 )
             normalized_reference = {
                 "evidence_index": index,
@@ -414,6 +422,16 @@ def parse_agent_response(
 
     supporting = validate_references("supporting_evidence", "SUPPORTS")
     refuting = validate_references("refuting_evidence", "REFUTES")
+    overlapping_indices = {
+        reference["evidence_index"] for reference in supporting
+    }.intersection(
+        reference["evidence_index"] for reference in refuting
+    )
+    if overlapping_indices:
+        raise ValueError(
+            f"{expected_role} cited evidence indices in both supporting and "
+            f"refuting lists: {sorted(overlapping_indices)}."
+        )
     class_probabilities = data.get("class_probabilities")
     if class_probabilities is not None:
         class_probabilities = validate_class_probabilities(
@@ -550,31 +568,81 @@ def initiate_agent_chat(user_proxy, recipient, role, **kwargs):
         raise RuntimeError(f"{role} API request failed.") from exc
 
 
+class InvalidPredictionResponse(ValueError):
+    def __init__(self, message, attempts):
+        super().__init__(message)
+        self.attempts = attempts
+
+
+def request_validated_prediction_response(
+    user_proxy,
+    recipient,
+    role,
+    message,
+    validator,
+    retry_callback=None,
+):
+    global _CURRENT_PREDICTION_EVENT_ID
+    validation_error = None
+    for attempt in range(1, MAX_PREDICTION_RESPONSE_ATTEMPTS + 1):
+        attempt_message = message
+        if validation_error is not None:
+            attempt_message += (
+                "\n\nYour previous response failed validation: "
+                f"{validation_error}\nReturn a corrected JSON response. "
+                "Keep every structured evidence citation consistent with "
+                "the supplied Stage-2 classification; discuss mixed or "
+                "partial evidence only in reasoning and limitations."
+            )
+        response = initiate_agent_chat(
+            user_proxy,
+            recipient,
+            role,
+            clear_history=True,
+            message=attempt_message,
+            cache=None,
+            summary_method="last_msg",
+            max_turns=1,
+        )
+        try:
+            return validator(getattr(response, "summary", None))
+        except ValueError as exc:
+            validation_error = str(exc)
+            if attempt == MAX_PREDICTION_RESPONSE_ATTEMPTS:
+                raise InvalidPredictionResponse(
+                    f"{role} response failed validation after {attempt} "
+                    f"attempts: {exc}",
+                    attempts=attempt,
+                ) from exc
+            if _CURRENT_PREDICTION_EVENT_ID is not None:
+                _RETRIED_PREDICTION_CLAIMS.add(
+                    _CURRENT_PREDICTION_EVENT_ID
+                )
+            if retry_callback is not None:
+                retry_callback()
+
+
 def request_fact_checker(
     user_proxy,
     agent,
     role,
     message,
-    summary_prompt,
     claim,
     evidence_catalog,
+    retry_callback=None,
 ):
-    response = initiate_agent_chat(
+    return request_validated_prediction_response(
         user_proxy,
         agent,
         f"Fact Checker {role}",
-        clear_history=True,
-        message=message,
-        cache=None,
-        summary_method="reflection_with_llm",
-        summary_args={"summary_prompt": summary_prompt},
-        max_turns=1,
-    )
-    return parse_agent_response(
-        getattr(response, "summary", None),
-        claim,
-        evidence_catalog,
-        role,
+        message,
+        lambda response: parse_agent_response(
+            response,
+            claim,
+            evidence_catalog,
+            role,
+        ),
+        retry_callback=retry_callback,
     )
 
 
@@ -607,7 +675,6 @@ def run_fact_checking_rounds(
     synthesizer,
     dataset,
     summary_prompt,
-    synthesizer_summary_prompt,
     prior_agent_responses=None,
     prior_synthesizer_analysis=None,
     adaptive_round=None,
@@ -713,7 +780,6 @@ def run_fact_checking_rounds(
                 agents[role],
                 role,
                 message,
-                summary_prompt,
                 item["claim"],
                 evidence_catalog,
             )
@@ -754,43 +820,45 @@ def run_fact_checking_rounds(
             evidence_catalog=evidence_catalog,
             round_number=round_number,
         )
-        synthesizer_response = initiate_agent_chat(
-            user_proxy,
-            synthesizer,
-            "Synthesizer",
-            clear_history=True,
-            message=synthesizer_message,
-            cache=None,
-            summary_method="reflection_with_llm",
-            summary_args={"summary_prompt": synthesizer_summary_prompt},
-            max_turns=1,
-        )
-        synthesizer_analysis = parse_synthesizer_response(
-            getattr(synthesizer_response, "summary", None),
-            require_analysis=True,
-        )
-        valid_evidence_indices = {
-            entry["evidence_index"] for entry in evidence_catalog
-        }
-        if any(
-            index not in valid_evidence_indices
-            for index in synthesizer_analysis["relevant_evidence_indices"]
-        ):
-            raise ValueError(
-                "Synthesizer referenced evidence not supplied to the agents."
-            )
-
         prediction_disagreement = len({
             latest_responses[role]["prediction"]
             for role in AGENT_ROLES
         }) > 1
-        if prediction_disagreement != (
-            "PREDICTION" in synthesizer_analysis["disagreement_types"]
-        ):
-            raise ValueError(
-                "Synthesizer disagreement analysis does not match the agent "
-                "predictions."
+
+        def validate_synthesizer_response(response_text):
+            analysis = parse_synthesizer_response(
+                response_text,
+                require_analysis=True,
             )
+            invalid_indices = [
+                index
+                for index in analysis["relevant_evidence_indices"]
+                if index not in valid_evidence_indices
+            ]
+            if invalid_indices:
+                raise ValueError(
+                    "Synthesizer referenced evidence indices not supplied "
+                    f"to the agents: {invalid_indices}."
+                )
+            if prediction_disagreement != (
+                "PREDICTION" in analysis["disagreement_types"]
+            ):
+                raise ValueError(
+                    "Synthesizer PREDICTION disagreement type must match "
+                    "whether the fact-checker predictions differ."
+                )
+            return analysis
+
+        valid_evidence_indices = {
+            entry["evidence_index"] for entry in evidence_catalog
+        }
+        synthesizer_analysis = request_validated_prediction_response(
+            user_proxy,
+            synthesizer,
+            "Synthesizer",
+            synthesizer_message,
+            validate_synthesizer_response,
+        )
 
         round_history.append({
             "round": round_number,
@@ -852,7 +920,18 @@ def create_synthesizer_message(
             "and reassessment_instructions. disagreement_types may contain "
             "PREDICTION, EVIDENCE, REASONING, COVERAGE, and "
             "UNSUPPORTED_SHARED_CONCLUSION. reassessment_instructions maps "
-            "agent role P, M, or N to a specific instruction."
+            "agent role P, M, or N to a specific instruction. feedback, "
+            "suggestion, and explanation must be non-empty strings; terminate "
+            "and disagreement_exists must be booleans. disagreement_exists "
+            "must be true exactly when disagreement_types is non-empty. Use "
+            "only the listed disagreement types and agent roles, with no "
+            "duplicates. Each prediction_differences item must contain a "
+            "valid agent and a True, Half, or False prediction. "
+            "relevant_evidence_indices must contain unique positive indices "
+            "from the supplied evidence catalog. reassessment_instructions "
+            "must map only P, M, or N to non-empty instructions. The "
+            "PREDICTION disagreement type must match whether the three agent "
+            "predictions differ."
         )
 
     res1_prediction, res1_justification = extract_values(
@@ -959,6 +1038,34 @@ def create_agent_reassessment_message(
     return f"{evidence_message}\n\n{reassessment}"
 
 
+def evidence_reference_contract(dataset):
+    if dataset == "RAWFC":
+        return (
+            "Structured evidence-citation contract: supporting_evidence may "
+            "contain only supplied evidence indices classified SUPPORTS by "
+            "Stage 2; refuting_evidence may contain only supplied indices "
+            "classified REFUTES by Stage 2. Do not cite an index with any "
+            "other or missing classification, invent indices, repeat an "
+            "index, or put one index in both lists. A report_index, when "
+            "included, must match the evidence catalog. Never change or "
+            "override a Stage-2 classification. You may discuss partial "
+            "support, mixed evidence, source-text nuance, or a disagreement "
+            "with a Stage-2 classification in reasoning and limitations, but "
+            "such discussion does not change which structured citation list "
+            "the evidence is allowed in."
+        )
+    return (
+        "结构化证据引用约定：supporting_evidence只能包含Stage 2分类为"
+        "SUPPORTS的已提供证据索引；refuting_evidence只能包含Stage 2分类为"
+        "REFUTES的已提供索引。其他分类或缺少分类的证据不得放入这两个"
+        "列表。不得编造或重复索引，也不得将同一索引放入两个列表。"
+        "如填写report_index，必须与证据目录一致。不得更改或覆盖Stage 2"
+        "分类。可以在reasoning和limitations中讨论部分支持、混合证据、"
+        "原文细节或对Stage 2分类的不同看法，但这些讨论不得改变结构化"
+        "引用允许放入的列表。"
+    )
+
+
 # ============================================================
 # META MESSAGE
 # ============================================================
@@ -1036,10 +1143,9 @@ def create_meta_message(
         evidence += no_evidence_text
 
     message = (
-
         f"{claim_prefix}{item['claim']}\n\n"
-        f"{evidence}"
-
+        f"{evidence}\n"
+        f"{evidence_reference_contract(dataset)}"
     )
 
     return message
@@ -1239,12 +1345,14 @@ def create_finalizer_message(
             "citations, contradictions, and agent reasoning. Do not select a "
             "verdict by majority vote. Explain how you weigh conflicting "
             "evidence and partial coverage. Cite only supplied evidence "
-            "indices and do not add outside facts."
+            "indices and do not add outside facts. "
+            f"{evidence_reference_contract(dataset)}"
             if dataset == "RAWFC"
             else
             "请根据提供的已验证证据、引用、矛盾和核查员推理直接评估主张。"
             "不得按多数票决定。解释如何权衡冲突证据和部分覆盖情况。"
             "只能引用提供的证据索引，不得添加外部事实。"
+            f"{evidence_reference_contract(dataset)}"
         )
         return (
             f"{language}\nCase data (JSON):\n"
@@ -1351,30 +1459,121 @@ def finalize_prediction(item, prediction_run, user_proxy, finalizer, dataset):
         round_history=prediction_run["round_history"],
         synthesizer_analysis=prediction_run["synthesizer_analysis"],
     )
-    finalizer_summary_prompt = (
-        "Return ONLY JSON with fields agent (Finalizer), claim, "
-        "prediction (True|Half|False), supporting_evidence, "
-        "refuting_evidence, reasoning, and limitations. Evidence "
-        "references must contain evidence_index and reason."
-    )
-    response = initiate_agent_chat(
+    return request_validated_prediction_response(
         user_proxy,
         finalizer,
         "Finalizer",
-        clear_history=True,
-        message=finalizer_message,
-        cache=None,
-        summary_method="reflection_with_llm",
-        summary_args={"summary_prompt": finalizer_summary_prompt},
-        max_turns=1,
+        finalizer_message,
+        lambda response: parse_agent_response(
+            response,
+            item["claim"],
+            prediction_run["evidence_catalog"],
+            "Finalizer",
+        ),
     )
-    parsed = parse_agent_response(
-        getattr(response, "summary", None),
-        item["claim"],
-        prediction_run["evidence_catalog"],
-        "Finalizer",
+
+
+def is_complete_prediction_output(payload, item, run_id):
+    if not isinstance(payload, dict):
+        return False
+    for field in ("event_id", "claim", "label", "run_id"):
+        expected = run_id if field == "run_id" else item[field]
+        if payload.get(field) != expected:
+            return False
+    try:
+        prediction = normalize_prediction(payload.get("prediction"))
+    except ValueError:
+        return False
+    finalizer = payload.get("finalizer_response")
+    if not isinstance(finalizer, dict) or finalizer.get("agent") != "Finalizer":
+        return False
+    try:
+        finalizer_prediction = normalize_prediction(
+            finalizer.get("prediction")
+        )
+    except ValueError:
+        return False
+    if finalizer_prediction != prediction:
+        return False
+    responses = payload.get("agent_responses")
+    if not isinstance(responses, dict) or set(responses) != set(AGENT_ROLES):
+        return False
+    return all(
+        isinstance(responses[role], dict)
+        and responses[role].get("agent") == role
+        for role in AGENT_ROLES
     )
-    return parsed
+
+
+def validate_prediction_checkpoint(payload, item, run_id):
+    if not is_complete_prediction_output(payload, item, run_id):
+        raise ValueError(
+            f"Completed prediction checkpoint for {item['event_id']} does "
+            "not match its claim, label, run ID, or required output fields."
+        )
+
+
+def restore_prediction_output_from_database(item, run, args):
+    final_prediction = None
+    finalizer_response = None
+    for candidate in reversed(
+        get_final_predictions(run["run_id"], db_path=args.db_path)
+    ):
+        response = candidate.get("finalizer_response")
+        if isinstance(response, dict):
+            final_prediction = candidate
+            finalizer_response = response
+            break
+    if final_prediction is None:
+        print("Prediction recovery: no structured finalizer response found.")
+        return None
+
+    responses = {}
+    for record in get_agent_responses(run["run_id"], db_path=args.db_path):
+        role = record.get("agent_name")
+        response = record.get("response")
+        if role in AGENT_ROLES and isinstance(response, dict):
+            responses[role] = response
+    if set(responses) != set(AGENT_ROLES):
+        print(
+            "Prediction recovery: missing fact-checker responses "
+            f"({sorted(responses)})."
+        )
+        return None
+
+    confidence_history = get_confidence_scores(
+        run["run_id"], db_path=args.db_path
+    )
+    reliability_assessment = (
+        confidence_history[-1].get("score_payload")
+        if confidence_history
+        else None
+    )
+    payload = {
+        "event_id": item["event_id"],
+        "claim": item["claim"],
+        "label": item["label"],
+        "run_id": run["run_id"],
+        "dataset_name": item.get("dataset_name", args.dataset),
+        "dataset_split": item.get("dataset_split", args.task),
+        "prediction": normalize_prediction(
+            final_prediction.get("prediction")
+        ),
+        "justification": final_prediction.get("justification", ""),
+        "finalizer_response": finalizer_response,
+        "agent_responses": responses,
+        "round_history": [],
+        "synthesizer_analysis": {},
+        "reliability_assessment": reliability_assessment,
+    }
+    if is_complete_prediction_output(payload, item, run["run_id"]):
+        return payload
+    print(
+        "Prediction recovery: stored records do not satisfy the output "
+        f"contract (finalizer={finalizer_response.get('agent')!r}, "
+        f"roles={sorted(responses)}, prediction={payload['prediction']!r})."
+    )
+    return None
 
 
 # ============================================================
@@ -1383,6 +1582,9 @@ def finalize_prediction(item, prediction_run, user_proxy, finalizer, dataset):
 
 def _run_prediction_pipeline():
     global _ACTIVE_DATABASE_RUN_ID, _ACTIVE_DATABASE_PATH
+    global _CURRENT_PREDICTION_EVENT_ID
+    _CURRENT_PREDICTION_EVENT_ID = None
+    _RETRIED_PREDICTION_CLAIMS.clear()
 
     parser = argparse.ArgumentParser(
 
@@ -1396,7 +1598,7 @@ def _run_prediction_pipeline():
 
         "--model_name",
         type=str,
-        default="claude-opus-4.8",
+        default="qwen-3.8-27b",
         help="Base model"
 
     )
@@ -1735,16 +1937,6 @@ def _run_prediction_pipeline():
             "(same schema), reasoning, and limitations (array of strings)."
         )
 
-        synthesizer_summary_prompt = (
-            "Return ONLY JSON with fields feedback, suggestion, terminate "
-            "(boolean), disagreement_exists (boolean), disagreement_types "
-            "(array of PREDICTION|EVIDENCE|REASONING|COVERAGE|"
-            "UNSUPPORTED_SHARED_CONCLUSION), agents_involved (array of P|M|N), "
-            "prediction_differences (array of {agent,prediction}), "
-            "relevant_evidence_indices (array of integers), explanation, and "
-            "reassessment_instructions (object mapping P|M|N to instruction)."
-        )
-
         max_turns = MAX_PREDICTION_ROUNDS
 
     else:
@@ -1796,16 +1988,6 @@ def _run_prediction_pipeline():
             "supporting_evidence（包含evidence_index、可选report_index、"
             "reason的对象数组）、refuting_evidence（相同结构）、reasoning和"
             "limitations（字符串数组）。"
-        )
-
-        synthesizer_summary_prompt = (
-            "仅返回JSON，字段为feedback、suggestion、terminate（布尔值）、"
-            "disagreement_exists（布尔值）、disagreement_types（包含"
-            "PREDICTION|EVIDENCE|REASONING|COVERAGE|"
-            "UNSUPPORTED_SHARED_CONCLUSION的数组）、agents_involved"
-            "（P|M|N数组）、prediction_differences（agent和prediction对象数组）、"
-            "relevant_evidence_indices（整数数组）、explanation和"
-            "reassessment_instructions（将P|M|N映射到具体指示的对象）。"
         )
 
         max_turns = MAX_PREDICTION_ROUNDS
@@ -1936,26 +2118,81 @@ def _run_prediction_pipeline():
     # ========================================================
 
     i = 0
+    completed_claims = 0
+    resumed_claims = 0
+    failed_claims = 0
+
+    def fail_claim(run_id, item, error):
+        global _ACTIVE_DATABASE_RUN_ID, _CURRENT_PREDICTION_EVENT_ID
+        nonlocal failed_claims
+        record_failed_claim(
+            run_id,
+            "prediction",
+            type(error).__name__,
+            f"{type(error).__name__}: {error}",
+            db_path=args.db_path,
+        )
+        update_run_status(
+            run_id,
+            "failed",
+            db_path=args.db_path,
+            error_summary=f"{type(error).__name__}: {error}",
+        )
+        failed_claims += 1
+        _ACTIVE_DATABASE_RUN_ID = None
+        _CURRENT_PREDICTION_EVENT_ID = None
+        print(
+            f"Prediction failed for claim {item['event_id']}; "
+            f"continuing: {error}"
+        )
 
     while i < len(data):
 
         item = data[i]
-        run = ensure_claim_run(
-            item["event_id"],
-            item["claim"],
-            item["label"],
-            item.get("dataset_name", args.dataset),
-            item.get("dataset_split", args.task),
-            run_id=item.get("run_id"),
-            configuration={
-                "model_name": args.model_name,
-                "adaptive_verification": args.adaptive_verification,
-            },
-            adaptive_verification_enabled=args.adaptive_verification,
-            db_path=args.db_path,
-        )
+        output_file = output_dir / f"{item['event_id']}.json"
+        existing_output = None
+        if output_file.is_file():
+            try:
+                with open(output_file, "r", encoding="utf-8") as file:
+                    existing_output = json.load(file)
+            except (OSError, json.JSONDecodeError) as exc:
+                print(
+                    f"Existing prediction JSON could not be read "
+                    f"({output_file}): {exc}"
+                )
+
+        run_id = item.get("run_id")
+        if run_id is None and isinstance(existing_output, dict):
+            run_id = existing_output.get("run_id")
+        run_configuration = {
+            "model_name": args.model_name,
+            "adaptive_verification": args.adaptive_verification,
+        }
+        if run_id is None:
+            run = get_or_resume_claim_run(
+                item["event_id"],
+                item["claim"],
+                item["label"],
+                item.get("dataset_name", args.dataset),
+                item.get("dataset_split", args.task),
+                configuration=run_configuration,
+                db_path=args.db_path,
+            )
+        else:
+            run = ensure_claim_run(
+                item["event_id"],
+                item["claim"],
+                item["label"],
+                item.get("dataset_name", args.dataset),
+                item.get("dataset_split", args.task),
+                run_id=run_id,
+                configuration=run_configuration,
+                adaptive_verification_enabled=args.adaptive_verification,
+                db_path=args.db_path,
+            )
         _ACTIVE_DATABASE_RUN_ID = run["run_id"]
         _ACTIVE_DATABASE_PATH = args.db_path
+        _CURRENT_PREDICTION_EVENT_ID = item["event_id"]
 
         print("\n" + "=" * 60)
 
@@ -1976,6 +2213,80 @@ def _run_prediction_pipeline():
 
         print("=" * 60)
 
+        try:
+            if (
+                isinstance(existing_output, dict)
+                and existing_output.get("run_id") is not None
+                and existing_output.get("run_id") != run["run_id"]
+            ):
+                raise ValueError(
+                    f"Output file {output_file} belongs to run "
+                    f"{existing_output['run_id']}, not {run['run_id']}. "
+                    "Use a separate output directory for a new experiment."
+                )
+
+            run_status = get_run_status(run["run_id"], db_path=args.db_path)
+            database_output = get_prediction_output(
+                run["run_id"],
+                db_path=args.db_path,
+            )
+            if database_output is not None:
+                validate_prediction_checkpoint(
+                    database_output, item, run["run_id"]
+                )
+                if (
+                    existing_output is not None
+                    and is_complete_prediction_output(
+                        existing_output, item, run["run_id"]
+                    )
+                ):
+                    pass
+                else:
+                    save_data_to_json(database_output, output_file)
+                if run_status != "completed":
+                    update_run_status(
+                        run["run_id"],
+                        "completed",
+                        db_path=args.db_path,
+                    )
+                resumed_claims += 1
+                _ACTIVE_DATABASE_RUN_ID = None
+                _CURRENT_PREDICTION_EVENT_ID = None
+                i += 1
+                continue
+
+            if run_status == "completed":
+                if is_complete_prediction_output(
+                    existing_output, item, run["run_id"]
+                ):
+                    resumed_claims += 1
+                else:
+                    restored_output = restore_prediction_output_from_database(
+                        item, run, args
+                    )
+                    if restored_output is not None:
+                        save_data_to_json(restored_output, output_file)
+                    else:
+                        print(
+                            "This run is already complete in the database, "
+                            "but its prediction records are incomplete; "
+                            "skipping it to avoid regenerating predictions."
+                        )
+                    resumed_claims += 1
+                _ACTIVE_DATABASE_RUN_ID = None
+                _CURRENT_PREDICTION_EVENT_ID = None
+                i += 1
+                continue
+        except Exception as exc:
+            fail_claim(run["run_id"], item, exc)
+            i += 1
+            continue
+
+        update_run_status(
+            run["run_id"],
+            "running",
+            db_path=args.db_path,
+        )
         results_data = {
 
             "event_id": item["event_id"],
@@ -2022,19 +2333,23 @@ def _run_prediction_pipeline():
         # ====================================================
 
         print(f"\n--- Prediction rounds (maximum {max_turns}) ---")
-        prediction_run = run_fact_checking_rounds(
-            item,
-            user_proxy,
-            {
-                "P": fact_checker_p,
-                "M": fact_checker_m,
-                "N": fact_checker_n,
-            },
-            synthesizer,
-            args.dataset,
-            summary_prompt,
-            synthesizer_summary_prompt,
-        )
+        try:
+            prediction_run = run_fact_checking_rounds(
+                item,
+                user_proxy,
+                {
+                    "P": fact_checker_p,
+                    "M": fact_checker_m,
+                    "N": fact_checker_n,
+                },
+                synthesizer,
+                args.dataset,
+                summary_prompt,
+            )
+        except Exception as exc:
+            fail_claim(run["run_id"], item, exc)
+            i += 1
+            continue
         latest_responses = prediction_run["latest_responses"]
         synthesizer_analysis = prediction_run["synthesizer_analysis"]
         results_data["agent_responses"] = latest_responses
@@ -2042,13 +2357,18 @@ def _run_prediction_pipeline():
         results_data["synthesizer_analysis"] = synthesizer_analysis
 
         print("\n--- Finalizer ---")
-        finalizer_response = finalize_prediction(
-            item,
-            prediction_run,
-            user_proxy,
-            finalizer,
-            args.dataset,
-        )
+        try:
+            finalizer_response = finalize_prediction(
+                item,
+                prediction_run,
+                user_proxy,
+                finalizer,
+                args.dataset,
+            )
+        except Exception as exc:
+            fail_claim(run["run_id"], item, exc)
+            i += 1
+            continue
         prediction = finalizer_response["prediction"]
         justification = finalizer_response["reasoning"]
 
@@ -2078,11 +2398,16 @@ def _run_prediction_pipeline():
             "initial_reliability_assessment": initial_reliability_assessment,
             "initial_finalizer_response": initial_finalizer_response,
         }
-        store_prediction_stage(
-            run["run_id"],
-            initial_persistence_data,
-            db_path=args.db_path,
-        )
+        try:
+            store_prediction_stage(
+                run["run_id"],
+                initial_persistence_data,
+                db_path=args.db_path,
+            )
+        except Exception as exc:
+            fail_claim(run["run_id"], item, exc)
+            i += 1
+            continue
 
         if args.adaptive_verification:
             from evidence_extraction import (
@@ -2215,7 +2540,6 @@ def _run_prediction_pipeline():
                     synthesizer,
                     "RAWFC",
                     summary_prompt,
-                    synthesizer_summary_prompt,
                     prior_agent_responses=prior_responses,
                     prior_synthesizer_analysis=prior_synthesizer,
                     adaptive_round=adaptive_round,
@@ -2261,25 +2585,30 @@ def _run_prediction_pipeline():
                     threshold_status=threshold_status,
                 )
 
-            adaptive_run = run_adaptive_verification(
-                adaptive_item,
-                raw_claim["reports"],
-                reliability_assessment,
-                {
-                    "extract_reports": extract_adaptive_reports,
-                    "verify_reports": verify_adaptive_reports,
-                    "reassess": reassess_adaptive_item,
-                    "score": score_adaptive_item,
-                },
-                max_rounds=args.max_adaptive_rounds,
-                additional_reports_per_round=args.adaptive_top_k,
-                reliability_target=scoring_thresholds.get(
-                    "high_at_or_above", 0.75
-                ),
-                low_reliability_threshold=(
-                    args.adaptive_reliability_threshold
-                ),
-            )
+            try:
+                adaptive_run = run_adaptive_verification(
+                    adaptive_item,
+                    raw_claim["reports"],
+                    reliability_assessment,
+                    {
+                        "extract_reports": extract_adaptive_reports,
+                        "verify_reports": verify_adaptive_reports,
+                        "reassess": reassess_adaptive_item,
+                        "score": score_adaptive_item,
+                    },
+                    max_rounds=args.max_adaptive_rounds,
+                    additional_reports_per_round=args.adaptive_top_k,
+                    reliability_target=scoring_thresholds.get(
+                        "high_at_or_above", 0.75
+                    ),
+                    low_reliability_threshold=(
+                        args.adaptive_reliability_threshold
+                    ),
+                )
+            except Exception as exc:
+                fail_claim(run["run_id"], item, exc)
+                i += 1
+                continue
             final_adaptive_item = adaptive_run["item"]
             adaptive_summary = final_adaptive_item.get(
                 "adaptive_verification",
@@ -2348,41 +2677,29 @@ def _run_prediction_pipeline():
                 "adaptive_verification": adaptive_summary,
             })
 
-        store_prediction_stage(
-            run["run_id"],
-            {
-                **results_data,
-                "initial_reliability_assessment": (
-                    initial_reliability_assessment
-                ),
-                "initial_finalizer_response": initial_finalizer_response,
-            },
-            complete=True,
-            db_path=args.db_path,
-        )
+        try:
+            store_prediction_stage(
+                run["run_id"],
+                {
+                    **results_data,
+                    "initial_reliability_assessment": (
+                        initial_reliability_assessment
+                    ),
+                    "initial_finalizer_response": initial_finalizer_response,
+                },
+                complete=True,
+                db_path=args.db_path,
+                output_payload=results_data,
+            )
+            save_data_to_json(results_data, output_file)
+        except Exception as exc:
+            fail_claim(run["run_id"], item, exc)
+            i += 1
+            continue
 
-        # ====================================================
-        # SAVE RESULT
-        # ====================================================
-
-        json_name = results_data["event_id"]
-
-        output_file = (
-
-            output_dir
-            / f"{json_name}.json"
-
-        )
-
-        save_data_to_json(
-
-            results_data,
-
-            output_file
-
-        )
-
+        completed_claims += 1
         _ACTIVE_DATABASE_RUN_ID = None
+        _CURRENT_PREDICTION_EVENT_ID = None
         i += 1
 
         print(
@@ -2398,14 +2715,12 @@ def _run_prediction_pipeline():
 
     print("\n" + "=" * 60)
 
-    print(
-        "Prediction completed successfully."
-    )
-
-    print(
-        f"Total claims processed: "
-        f"{len(data)}"
-    )
+    print("Prediction execution finished.")
+    print(f"Total claims: {len(data)}")
+    print(f"Completed: {completed_claims}")
+    print(f"Resumed: {resumed_claims}")
+    print(f"Failed: {failed_claims}")
+    print(f"Retried claims: {len(_RETRIED_PREDICTION_CLAIMS)}")
 
     print("=" * 60)
 

@@ -16,3 +16,9 @@
 }
 
 仅使用证据目录中的evidence_index。只有证据项提供report_index时才填写。无相应证据时使用空数组。不得提供置信度分数。
+
+证据引用约定：
+- supporting_evidence只能包含已提供且Stage 2分类恰好为SUPPORTS的证据索引。
+- refuting_evidence只能包含已提供且Stage 2分类恰好为REFUTES的证据索引。
+- 不得引用其他分类或缺少分类的证据，不得编造或重复索引，也不得将同一索引放入两个列表。填写的report_index必须与证据目录一致。
+- 不得更改Stage 2分类。可以在reasoning和limitations中讨论部分支持、混合证据、原文细节或对Stage 2分类的不同看法，但结构化引用仍必须遵守上述分类。

@@ -14,11 +14,16 @@
 
 6. **处理缺少证据的情况：** 如果报道中没有与主张相关的信息，则将 `have_evidence` 设置为 `false`，并将 `evidence` 设置为空字符串。
 
-7. **返回有效JSON：** 仅返回符合以下结构的有效JSON对象：
+7. **返回有效JSON：** 仅返回包含以下两个字段的有效JSON对象，不要添加
+Markdown或其他文字：
 
 {
-  "have_evidence": "true/false",
+  "have_evidence": "true",
   "evidence": "提取的相关证据"
 }
+
+`have_evidence` 必须是布尔值 `true`/`false` 或字符串 `"true"`/`"false"`。
+为 true 时，`evidence` 必须是非空字符串或非空字符串数组；为 false 时，
+`evidence` 必须是空字符串或空数组。不得在标记无证据时返回证据文本。
 
 重要说明：你的任务仅限于提取潜在证据。不要判断主张的真实性，也不要给出最终核查结论。

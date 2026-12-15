@@ -46,3 +46,11 @@
   ]
 }
 没有证据评估、直接矛盾或一致性分组时，使用空数组。CORROBORATES分组中的分类必须相同，且为SUPPORTS或REFUTES。SUPPORTS_DIFFERENT_PARTS分组中的分类必须均为PARTIAL SUPPORTS。
+
+验证要求：
+1. 每条提供的 evidence_index 必须恰好返回一条评估，不得遗漏或重复。
+2. relevance 仅可为 RELEVANT、IRRELEVANT、UNCERTAIN；classification 仅可为 SUPPORTS、REFUTES、NEUTRAL、INSUFFICIENT；scope 仅可为 FULL、PARTIAL、UNCLEAR。解释必须非空。
+3. IRRELEVANT 或 UNCERTAIN 项不得分类为 SUPPORTS 或 REFUTES。
+4. 每条矛盾必须引用两个不同的已提供索引，且两项均为 RELEVANT，其中一项为 SUPPORTS，另一项为 REFUTES；同一无序索引对不得重复。只有直接冲突才可标为矛盾。
+5. 每个一致性分组至少包含两个不同的已提供索引且解释非空。CORROBORATES 仅可包含分类相同的 RELEVANT SUPPORTS 或 RELEVANT REFUTES 项。SUPPORTS_DIFFERENT_PARTS 仅可包含 RELEVANT、PARTIAL、SUPPORTS 项。
+6. 相同关系和相同无序证据索引只返回一个分组，将相关解释合并在一起。

@@ -10,10 +10,14 @@ from config import ModelConfig
 from report_ranking import select_reports
 from database import (
     DEFAULT_DATABASE_PATH,
+    get_extraction_results_for_run,
+    get_or_resume_claim_run,
     initialize_database,
-    register_claim_and_run,
+    record_failed_claim,
+    record_failed_report,
     store_extraction_stage,
     update_run_status,
+    validate_experiment_id,
 )
 
 
@@ -25,6 +29,13 @@ if str(ROOT) not in sys.path:
 
 # Keep the project root absolute so CLI defaults work from any working directory.
 DEFAULT_TOP_K_REPORTS = 5
+MAX_RESPONSE_ATTEMPTS = 3
+
+
+class InvalidExtractionResponse(ValueError):
+    def __init__(self, message, attempts):
+        super().__init__(message)
+        self.attempts = attempts
 
 
 def extract_outermost_json(text):
@@ -88,9 +99,19 @@ def load_data(data_dir, dataset, task):
 
 def save_data_to_json(data, output_file):
     output_file.parent.mkdir(parents=True, exist_ok=True)
-
-    with open(output_file, "w", encoding="utf-8") as file:
-        json.dump(data, file, ensure_ascii=False, indent=4)
+    temporary_file = output_file.with_name(
+        f".{output_file.name}.{os.getpid()}.tmp"
+    )
+    try:
+        with open(temporary_file, "w", encoding="utf-8") as file:
+            json.dump(data, file, ensure_ascii=False, indent=4)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary_file, output_file)
+    except Exception:
+        if temporary_file.exists():
+            temporary_file.unlink()
+        raise
 
     print(f"Saved: {output_file}")
 
@@ -234,6 +255,7 @@ def extract_selected_report(
     evidence_extractor,
     user_proxy,
     dataset,
+    retry_callback=None,
 ):
     """Extract evidence from one previously selected report."""
     if not isinstance(selected_report, dict):
@@ -264,9 +286,12 @@ def extract_selected_report(
                 f"{claim}\n\n"
                 "新闻报道:\n"
                 f"{content}\n\n"
-                "请仅返回有效JSON对象，格式如下：\n"
-                '{"have_evidence": "true_or_false", '
-                '"evidence": "相关证据"}'
+                "请仅返回包含以下两个字段的有效JSON对象，不要添加Markdown或"
+                "其他文字。have_evidence必须是布尔值true/false或字符串"
+                "\"true\"/\"false\"；evidence必须是非空字符串或非空字符串数组。"
+                "若没有证据，have_evidence为false且evidence为空字符串或空数组。"
+                "若have_evidence为true，evidence必须包含非空文本：\n"
+                '{"have_evidence": "true", "evidence": "相关证据"}'
             )
         else:
             message = (
@@ -274,32 +299,52 @@ def extract_selected_report(
                 "the report that is relevant to the claim.\n\n"
                 f"Claim:\n{claim}\n\n"
                 f"News Report:\n{content}\n\n"
-                "Return ONLY a valid JSON object in exactly "
-                "this format:\n"
-                '{"have_evidence": "<true_or_false>", '
-                '"evidence": "<relevant_evidence>"}'
+                "Return only a JSON object with exactly these two fields. "
+                "have_evidence must be the boolean true/false or the string "
+                "\"true\"/\"false\". evidence must be a non-empty string or "
+                "a list of non-empty strings when have_evidence is true. "
+                "When have_evidence is false, evidence must be an empty "
+                "string or empty list. Do not include Markdown or other text.\n"
+                '{"have_evidence": "true", "evidence": "relevant evidence"}'
             )
-        try:
-            response = user_proxy.initiate_chat(
-                recipient=evidence_extractor,
-                clear_history=True,
-                message=message,
-                cache=None,
-                summary_method="last_msg",
-                max_turns=1,
-            )
-        except Exception as exc:
-            raise RuntimeError(
-                f"Evidence extraction request failed for report {report_index}."
-            ) from exc
-        try:
-            have_evidence, evidence = extract_values(
-                getattr(response, "summary", None)
-            )
-        except ValueError as exc:
-            raise ValueError(
-                f"Invalid extraction response for report {report_index}: {exc}"
-            ) from exc
+        validation_error = None
+        for attempt in range(1, MAX_RESPONSE_ATTEMPTS + 1):
+            attempt_message = message
+            if validation_error is not None:
+                attempt_message += (
+                    "\n\nYour previous response failed validation: "
+                    f"{validation_error}\nReturn a corrected response that "
+                    "satisfies every required field and value."
+                )
+            try:
+                response = user_proxy.initiate_chat(
+                    recipient=evidence_extractor,
+                    clear_history=True,
+                    message=attempt_message,
+                    cache=None,
+                    summary_method="last_msg",
+                    max_turns=1,
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Evidence extraction request failed for report "
+                    f"{report_index} on attempt {attempt}."
+                ) from exc
+            try:
+                have_evidence, evidence = extract_values(
+                    getattr(response, "summary", None)
+                )
+                break
+            except ValueError as exc:
+                validation_error = str(exc)
+                if attempt == MAX_RESPONSE_ATTEMPTS:
+                    raise InvalidExtractionResponse(
+                        f"Invalid extraction response for report "
+                        f"{report_index} after {attempt} attempts: {exc}",
+                        attempts=attempt,
+                    ) from exc
+                if retry_callback is not None:
+                    retry_callback()
 
     return build_report_result(
         report,
@@ -323,7 +368,7 @@ def main():
     parser.add_argument(
         "--model_name",
         type=str,
-        default="claude-opus-4.8",
+        default="qwen-3.8-27b",
         help="Name of the model to load"
     )
 
@@ -393,6 +438,15 @@ def main():
         default=DEFAULT_DATABASE_PATH,
         help="SQLite database path for persistent claim history",
     )
+    parser.add_argument(
+        "--experiment_id",
+        type=validate_experiment_id,
+        default=None,
+        help=(
+            "Optional isolated experiment name; creates a distinct run and "
+            "output subdirectory"
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -432,113 +486,296 @@ def main():
     evidence_extractor = None
     user_proxy = None
 
-    output_dir = (
-        Path(args.output_dir)
-        / args.dataset
-        / args.task
-    )
+    output_root = Path(args.output_dir)
+    if args.experiment_id:
+        output_root /= args.experiment_id
+    output_dir = output_root / args.dataset / args.task
+    summary = {
+        "completed": 0,
+        "resumed": 0,
+        "failed": 0,
+        "retried": 0,
+    }
+
+    def restore_report(selected_report, checkpoint):
+        report_index = selected_report["report_index"]
+        source = selected_report["report"]
+        if checkpoint["report_content"] != source["content"]:
+            raise ValueError(
+                f"Saved report {report_index} differs from the current dataset."
+            )
+        payload = checkpoint.get("report_payload")
+        if isinstance(payload, dict):
+            if (
+                payload.get("report_index") != report_index
+                or payload.get("report") != source["content"]
+            ):
+                raise ValueError(
+                    f"Saved report payload {report_index} does not match the "
+                    "current dataset."
+                )
+            return payload
+        evidence = [
+            record["evidence_text"]
+            for record in checkpoint["evidence_records"]
+        ]
+        if checkpoint["extraction_status"] == "success" and not evidence:
+            raise ValueError(
+                f"Saved successful extraction for report {report_index} "
+                "has no evidence records."
+            )
+        have_evidence = (
+            "true"
+            if evidence or checkpoint["extraction_status"] == "success"
+            else "false"
+        )
+        evidence_value = (
+            evidence[0]
+            if len(evidence) == 1
+            else evidence if evidence else ""
+        )
+        return build_report_result(
+            source,
+            report_index,
+            have_evidence,
+            evidence_value,
+            relevance_score=selected_report.get("relevance_score"),
+            duplicate_report_indices=selected_report.get(
+                "duplicate_report_indices"
+            ),
+            duplicate_reports=selected_report.get("duplicate_reports"),
+        )
 
     for item_number, item in enumerate(data, start=1):
-
         print(
-            f"\nProcessing claim "
-            f"{item_number}/{len(data)}: "
+            f"\nProcessing claim {item_number}/{len(data)}: "
             f"{item['event_id']}"
         )
-
-        run = register_claim_and_run(
-            item["event_id"],
-            item["claim"],
-            item["label"],
-            args.dataset,
-            args.task,
-            configuration={
-                "model_name": args.model_name,
-                "selection_strategy": args.selection_strategy,
-                "top_k": args.top_k,
-            },
-            db_path=args.db_path,
+        report_path = output_dir / (
+            item["event_id"].replace(".json", "") + ".json"
         )
-        results_data = {
-            "event_id": item["event_id"],
-            "claim": item["claim"],
-            "label": item["label"],
-            "run_id": run["run_id"],
-            "dataset_name": args.dataset,
-            "dataset_split": args.task,
+        prior_json = None
+        if report_path.is_file():
+            try:
+                prior_json = json.loads(report_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                prior_json = None
+        configuration = {
+            "model_name": args.model_name,
             "selection_strategy": args.selection_strategy,
-            "reports": [],
+            "top_k": args.top_k,
         }
+        if args.experiment_id:
+            configuration["experiment_id"] = args.experiment_id
 
+        run = None
+        retried_this_claim = False
         try:
+            run = get_or_resume_claim_run(
+                item["event_id"],
+                item["claim"],
+                item["label"],
+                args.dataset,
+                args.task,
+                configuration=configuration,
+                preferred_run_id=(
+                    prior_json.get("run_id")
+                    if isinstance(prior_json, dict)
+                    and isinstance(prior_json.get("run_id"), str)
+                    else None
+                ),
+                allow_new_run=args.experiment_id is not None,
+                db_path=args.db_path,
+            )
+            if run["resumed"]:
+                summary["resumed"] += 1
+            if run["run_status"] in {"created", "failed"}:
+                update_run_status(run["run_id"], "running", db_path=args.db_path)
+
             selected_reports = select_reports(
                 item["reports"],
                 item["claim"],
                 top_k=args.top_k,
                 strategy=args.selection_strategy,
             )
-
-            print(
-                f"  Selected {len(selected_reports)} "
-                f"of {len(item['reports'])} reports "
-                f"using {args.selection_strategy} selection"
-            )
-
-            for selected_report in selected_reports:
-                report_index = selected_report.get("report_index")
-                report = selected_report.get("report")
-                if not isinstance(report, dict):
-                    raise ValueError(
-                        f"Selected report {report_index!r} is malformed."
-                    )
-
-                print(
-                    f"  Report {report_index} "
-                    f"(relevance={selected_report.get('relevance_score')})"
+            checkpoints = {
+                row["original_report_index"]: row
+                for row in get_extraction_results_for_run(
+                    run["run_id"], args.db_path
                 )
-
-                report_content = report.get("content")
-                if not isinstance(report_content, str):
-                    raise ValueError(
-                        f"Selected report {report_index!r} has invalid content."
-                    )
-
-                if report_content.strip():
-                    if evidence_extractor is None or user_proxy is None:
-                        evidence_extractor, user_proxy = setup_agents(
-                            args.model_name,
-                            args.dataset,
+            }
+            if isinstance(prior_json, dict) and (
+                prior_json.get("run_id") == run["run_id"]
+                and isinstance(prior_json.get("reports"), list)
+            ):
+                for prior_report in prior_json["reports"]:
+                    report_index = prior_report.get("report_index")
+                    if isinstance(report_index, int):
+                        checkpoints.setdefault(
+                            report_index,
+                            {
+                                "report_content": prior_report.get("report"),
+                                "report_payload": prior_report,
+                                "evidence_records": [],
+                                "extraction_status": (
+                                    "success"
+                                    if prior_report.get("have_evidence")
+                                    == "true"
+                                    else "no_evidence"
+                                ),
+                            },
                         )
 
-                results_data["reports"].append(
-                    extract_selected_report(
+            report_results = {}
+            missing_reports = []
+            for selected_report in selected_reports:
+                report_index = selected_report["report_index"]
+                checkpoint = checkpoints.get(report_index)
+                if checkpoint is None:
+                    missing_reports.append(selected_report)
+                else:
+                    report_results[report_index] = restore_report(
+                        selected_report, checkpoint
+                    )
+
+            has_missing_text = any(
+                selected["report"]["content"].strip()
+                for selected in missing_reports
+            )
+            if has_missing_text and (
+                evidence_extractor is None or user_proxy is None
+            ):
+                evidence_extractor, user_proxy = setup_agents(
+                    args.model_name, args.dataset
+                )
+
+            failed_reports = []
+            retry_state = {"retried": False}
+            for selected_report in missing_reports:
+                report_index = selected_report["report_index"]
+                print(f"  Report {report_index}")
+                try:
+                    report_result = extract_selected_report(
                         selected_report,
                         item["claim"],
                         evidence_extractor,
                         user_proxy,
                         args.dataset,
+                        retry_callback=lambda: retry_state.update(
+                            {"retried": True}
+                        ),
                     )
-                )
+                    store_extraction_stage(
+                        run["run_id"],
+                        [report_result],
+                        selection_strategy=args.selection_strategy,
+                        complete=False,
+                        db_path=args.db_path,
+                    )
+                    report_results[report_index] = report_result
+                except Exception as exc:
+                    attempt_count = getattr(exc, "attempts", 1)
+                    record_failed_report(
+                        run["run_id"],
+                        report_index,
+                        attempt_count,
+                        type(exc).__name__,
+                        str(exc),
+                        db_path=args.db_path,
+                    )
+                    failed_reports.append(
+                        f"report {report_index}: {type(exc).__name__}: {exc}"
+                    )
+                    print(f"  Failed {failed_reports[-1]}")
 
+            if retry_state["retried"]:
+                retried_this_claim = True
+            if failed_reports:
+                error_summary = "; ".join(failed_reports)
+                record_failed_claim(
+                    run["run_id"],
+                    "evidence_extraction",
+                    "ReportExtractionFailure",
+                    error_summary,
+                    db_path=args.db_path,
+                )
+                update_run_status(
+                    run["run_id"],
+                    "failed",
+                    db_path=args.db_path,
+                    error_summary=error_summary,
+                )
+                summary["failed"] += 1
+                continue
+
+            ordered_results = [
+                report_results[selected["report_index"]]
+                for selected in selected_reports
+            ]
             store_extraction_stage(
                 run["run_id"],
-                results_data["reports"],
+                ordered_results,
                 selection_strategy=args.selection_strategy,
+                complete=True,
                 db_path=args.db_path,
             )
-            json_name = results_data["event_id"].replace(".json", "")
-            save_data_to_json(results_data, output_dir / f"{json_name}.json")
+            results_data = {
+                "event_id": item["event_id"],
+                "claim": item["claim"],
+                "label": item["label"],
+                "run_id": run["run_id"],
+                "dataset_name": args.dataset,
+                "dataset_split": args.task,
+                "selection_strategy": args.selection_strategy,
+                "reports": ordered_results,
+            }
+            if report_path.is_file():
+                try:
+                    existing = json.loads(
+                        report_path.read_text(encoding="utf-8")
+                    )
+                except (OSError, json.JSONDecodeError):
+                    existing = None
+                if (
+                    isinstance(existing, dict)
+                    and existing.get("run_id") not in {None, run["run_id"]}
+                ):
+                    raise ValueError(
+                        f"Refusing to overwrite {report_path} from another run. "
+                        "Use a new --experiment_id."
+                    )
+            save_data_to_json(results_data, report_path)
+            summary["completed"] += 1
         except Exception as exc:
-            update_run_status(
-                run["run_id"],
-                "failed",
-                db_path=args.db_path,
-                error_summary=f"{type(exc).__name__}: {exc}",
-            )
-            raise
+            if run is not None:
+                record_failed_claim(
+                    run["run_id"],
+                    "evidence_extraction",
+                    type(exc).__name__,
+                    str(exc),
+                    db_path=args.db_path,
+                )
+                update_run_status(
+                    run["run_id"],
+                    "failed",
+                    db_path=args.db_path,
+                    error_summary=f"{type(exc).__name__}: {exc}",
+                )
+            summary["failed"] += 1
+            print(f"  Claim failed: {type(exc).__name__}: {exc}")
+        finally:
+            if retried_this_claim:
+                summary["retried"] += 1
 
-    print("\nEvidence extraction completed.")
+    print(
+        "\nEvidence extraction summary: "
+        f"completed={summary['completed']}, resumed={summary['resumed']}, "
+        f"failed={summary['failed']}, retried={summary['retried']}"
+    )
+    return summary
 
 
 if __name__ == "__main__":
-    main()
+    result = main()
+    if result["failed"]:
+        sys.exit(1)

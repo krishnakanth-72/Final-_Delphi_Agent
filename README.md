@@ -7,7 +7,7 @@ prediction, and evaluates the predictions.
 ## Requirements
 
 - Python 3.10 or newer
-- A CodeCraft API key for the configured model
+- A Cerebras API key with access to one of the configured models
 - The RAWFC dataset in `dataset/RAWFC`
 
 Dependencies are declared in `requirements.txt` for pip.
@@ -28,10 +28,13 @@ python -m pip install -r requirements.txt
 Set the API key before running the LLM stages:
 
 ```powershell
-$env:CODECRAFT_API_KEY = "YOUR_API_KEY_HERE"
+$env:CEREBRAS_API_KEY = "YOUR_API_KEY_HERE"
 ```
 
-The default model is `claude-opus-4.8`, configured in `config.py`.
+The default model is `qwen-3.8-27b`. The configured Cerebras models are
+`qwen-3.8-27b`, `gpt-oss-120b`, and `inkling-2-small`; select another model
+with `--model_name`. Cerebras' OpenAI-compatible endpoint is used through
+AutoGen, so the Cerebras SDK is not required.
 
 ## Running the pipeline
 
@@ -50,11 +53,20 @@ specific consecutive range without repeating claims. Evidence verification
 processes all extraction results, and prediction processes all verification
 results in sorted order.
 
-Malformed or incomplete LLM responses stop the affected stage with an error
-instead of being saved as evidence or predictions. Evidence extraction defaults
-to the original first-K report selection in dataset order (`K=5`). BM25 ranking
-remains available as an optional experimental strategy. The top-K count can be
-changed with `--top_k`.
+Malformed or semantically invalid extraction and verification responses are
+retried up to three times, with validation feedback included in each retry.
+Failed reports and claims are recorded separately, and processing continues
+with remaining claims. Evidence extraction checkpoints each completed report
+in SQLite; rerunning the same configuration resumes from those checkpoints and
+restores missing JSON outputs when the saved records are sufficient. Completed
+verification results are likewise reused rather than regenerated. Runs with a
+different configuration require an explicit `--experiment_id`, which isolates
+both the run history and stage output directories. Each stage prints counts of
+completed, resumed, failed, and retried claims.
+
+Evidence extraction defaults to the original first-K report selection in
+dataset order (`K=5`). BM25 ranking remains available as an optional
+experimental strategy. The top-K count can be changed with `--top_k`.
 
 You can also run an individual stage:
 
@@ -68,6 +80,14 @@ python evidence_extraction.py --dataset RAWFC --task test --selection_strategy b
 python evidence_verifier.py --dataset RAWFC --task test
 python get_predition.py --dataset RAWFC --task test
 python evaluation.py
+```
+
+For an intentionally separate extraction/verification experiment, use the same
+experiment ID in both stages:
+
+```powershell
+python evidence_extraction.py --dataset RAWFC --task test --selection_strategy bm25 --experiment_id bm25
+python evidence_verifier.py --dataset RAWFC --task test --experiment_id bm25
 ```
 
 ### SQLite run history
@@ -116,10 +136,9 @@ extracted strings for compatibility and adds `evidence_assessments`,
 `verification_status`. Consistency groups identify corroborating reports or
 partial support for different claim components. The fact-checking stage
 displays the structured assessments when available and continues to accept
-older verification files. Claims with no extracted
-evidence are recorded as `no_evidence` without an LLM request. API or malformed
-response failures stop processing and do not become insufficient-evidence
-results.
+older verification files. Claims with no extracted evidence are recorded as `no_evidence` without an
+LLM request. Provider/API failures are recorded as failures; they are not
+reclassified as insufficient evidence.
 
 ### Multi-agent claim prediction
 

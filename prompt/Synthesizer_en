@@ -21,3 +21,9 @@ Return ONLY valid JSON:
 }
 
 Use empty arrays when there is no corresponding disagreement/reference. disagreement_exists must be true exactly when disagreement_types is non-empty. For an issue requiring reassessment, set terminate=false and include targeted instructions. For adequate agreement, use empty disagreement_types, empty instructions, and terminate=true. No confidence scores.
+
+Validation requirements:
+- feedback, suggestion, and explanation must be non-empty strings; terminate and disagreement_exists must be booleans.
+- Include every structured field shown above. disagreement_types may contain only the listed values, agents_involved and reassessment_instructions may name only P, M, or N, and arrays must not contain duplicate entries.
+- Each prediction_differences entry must identify P, M, or N and use True, Half, or False. Include PREDICTION in disagreement_types exactly when the three latest predictions differ.
+- relevant_evidence_indices must contain only unique positive indices from the supplied evidence catalog. Each reassessment instruction must be non-empty.

@@ -6,17 +6,23 @@ import os
 class ModelConfig:
     """Provide validated model settings without exposing API credentials."""
 
-    API_KEY_ENV = "CODECRAFT_API_KEY"
+    API_KEY_ENV = "CEREBRAS_API_KEY"
 
     def __init__(self):
-        # Keep provider/model settings here. Read the API key when requested so
-        # environment changes made after object creation are also respected.
+        # Cerebras supports the OpenAI-compatible chat completions API used by
+        # the AutoGen clients in this project.
         self.configs = {
-            "claude-opus-4.8": {
-                "base_url": "https://codecraftapi.com/v1",
-                "model": "claude-opus-4.8",
-                "cache_seed": 42,
-                "price": [0.008303, 0.008303],
+            "qwen-3.8-27b": {
+                "base_url": "https://api.cerebras.ai/v1",
+                "model": "qwen-3.8-27b",
+            },
+            "gpt-oss-120b": {
+                "base_url": "https://api.cerebras.ai/v1",
+                "model": "gpt-oss-120b",
+            },
+            "inkling-2-small": {
+                "base_url": "https://api.cerebras.ai/v1",
+                "model": "inkling-2-small",
             }
         }
 
