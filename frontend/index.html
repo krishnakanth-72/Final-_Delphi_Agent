@@ -1,0 +1,668 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DelphiAgent | Custom claim check</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #17243b;
+      --muted: #64748b;
+      --line: #e2e8f0;
+      --paper: #ffffff;
+      --canvas: #f3f6fa;
+      --blue: #315fd5;
+      --blue-dark: #244bb2;
+      --teal: #087f70;
+      --red: #b54747;
+      --gold: #986414;
+      --shadow: 0 16px 40px rgb(22 39 68 / 7%);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--canvas);
+      color: var(--ink);
+      font: 15px/1.55 "Segoe UI", Arial, sans-serif;
+    }
+
+    button, input, textarea { font: inherit; }
+    button { cursor: pointer; }
+
+    .shell { max-width: 1100px; margin: 0 auto; padding: 28px 22px 56px; }
+    .topbar { display: flex; align-items: center; gap: 12px; margin-bottom: 42px; }
+    .brand-mark {
+      display: grid;
+      width: 38px;
+      height: 38px;
+      place-items: center;
+      border-radius: 12px;
+      background: var(--ink);
+      color: white;
+      font-size: 15px;
+      font-weight: 800;
+    }
+    .brand-name { font-size: 15px; font-weight: 750; letter-spacing: -.02em; }
+    .brand-subtitle { color: var(--muted); font-size: 12px; }
+
+    .hero { max-width: 690px; margin: 0 auto 28px; text-align: center; }
+    .eyebrow {
+      color: var(--blue);
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: .14em;
+      text-transform: uppercase;
+    }
+    h1 { margin: 7px 0 8px; font-size: clamp(29px, 5vw, 42px); letter-spacing: -.045em; line-height: 1.12; }
+    .hero p { margin: 0; color: var(--muted); }
+
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) 285px; gap: 18px; align-items: start; }
+    .panel {
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      background: var(--paper);
+      box-shadow: var(--shadow);
+    }
+    .form-panel { padding: 24px; }
+    .panel-heading { margin: 0 0 4px; font-size: 18px; letter-spacing: -.02em; }
+    .panel-intro { margin: 0 0 20px; color: var(--muted); font-size: 13px; }
+    .field-label { display: block; margin-bottom: 7px; font-size: 13px; font-weight: 700; }
+
+    textarea, input[type="text"], input[type="url"] {
+      width: 100%;
+      border: 1px solid #d6deea;
+      border-radius: 10px;
+      background: #fff;
+      color: var(--ink);
+      outline: none;
+      transition: border-color .15s, box-shadow .15s;
+    }
+    textarea { min-height: 112px; padding: 12px 13px; resize: vertical; }
+    input[type="text"], input[type="url"] { min-height: 42px; padding: 9px 11px; }
+    textarea:focus, input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgb(49 95 213 / 12%); }
+    .hint { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
+
+    .mode-label { margin: 22px 0 9px; }
+    .mode-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .mode-option { position: relative; }
+    .mode-option input { position: absolute; opacity: 0; pointer-events: none; }
+    .mode-card {
+      display: block;
+      height: 100%;
+      padding: 13px 14px;
+      border: 1px solid var(--line);
+      border-radius: 11px;
+      background: #fff;
+      cursor: pointer;
+    }
+    .mode-card strong { display: block; margin-bottom: 3px; font-size: 13px; }
+    .mode-card span { display: block; color: var(--muted); font-size: 12px; line-height: 1.4; }
+    .mode-option input:checked + .mode-card { border-color: var(--blue); background: #f4f7ff; box-shadow: inset 0 0 0 1px var(--blue); }
+    .mode-option input:focus-visible + .mode-card { outline: 3px solid rgb(49 95 213 / 25%); }
+
+    .source-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 22px 0 9px; }
+    .source-heading .field-label { margin: 0; }
+    .quiet-button {
+      border: 0;
+      background: transparent;
+      color: var(--blue);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 4px 0;
+    }
+    .source-list { display: grid; gap: 11px; }
+    .source-card { padding: 13px; border: 1px solid var(--line); border-radius: 11px; background: #fbfcfe; }
+    .source-card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .source-number { color: var(--muted); font-size: 12px; font-weight: 700; }
+    .remove-source { border: 0; background: transparent; color: var(--red); font-size: 12px; }
+    .source-fields { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); gap: 9px; margin-bottom: 9px; }
+    .source-card textarea { min-height: 92px; }
+    .source-card input { font-size: 13px; }
+
+    .submit-row { display: flex; align-items: center; gap: 14px; margin-top: 20px; }
+    .primary-button {
+      min-height: 45px;
+      padding: 0 19px;
+      border: 0;
+      border-radius: 10px;
+      background: var(--blue);
+      color: white;
+      font-size: 13px;
+      font-weight: 750;
+      transition: background .15s, transform .15s;
+    }
+    .primary-button:hover:not(:disabled) { background: var(--blue-dark); transform: translateY(-1px); }
+    .primary-button:disabled { cursor: wait; opacity: .65; }
+    .privacy-note { color: var(--muted); font-size: 11px; }
+
+    .side-panel { padding: 19px; }
+    .side-panel h2 { margin: 0 0 12px; font-size: 14px; }
+    .step { display: grid; grid-template-columns: 27px 1fr; gap: 10px; margin: 13px 0; }
+    .step-number {
+      display: grid;
+      width: 25px;
+      height: 25px;
+      place-items: center;
+      border-radius: 8px;
+      background: #edf2ff;
+      color: var(--blue);
+      font-size: 11px;
+      font-weight: 800;
+    }
+    .step strong { display: block; font-size: 12px; }
+    .step p { margin: 2px 0 0; color: var(--muted); font-size: 11px; line-height: 1.45; }
+    .notice { margin-top: 17px; padding: 11px 12px; border-radius: 9px; background: #fff8e8; color: #75571c; font-size: 11px; }
+
+    .status { min-height: 22px; margin: 13px 0 0; color: var(--muted); font-size: 13px; }
+    .status.error { color: var(--red); }
+    .results { display: grid; gap: 14px; margin-top: 22px; }
+    .result-panel { padding: 20px; }
+    .result-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; margin-bottom: 12px; }
+    .result-title-row h2 { margin: 0; font-size: 16px; }
+    .stage-tag, .badge {
+      display: inline-flex;
+      align-items: center;
+      min-height: 23px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #edf2ff;
+      color: var(--blue-dark);
+      font-size: 10px;
+      font-weight: 800;
+      letter-spacing: .03em;
+      text-transform: uppercase;
+    }
+    .badge.supports { background: #e8f6f1; color: var(--teal); }
+    .badge.refutes { background: #fff0ef; color: var(--red); }
+    .badge.neutral, .badge.insufficient, .badge.uncertain { background: #fff6e3; color: var(--gold); }
+    .answer-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .subtle { color: var(--muted); font-size: 12px; }
+    .evidence-list { display: grid; gap: 10px; }
+    .evidence-item { padding: 12px; border: 1px solid var(--line); border-radius: 10px; }
+    .evidence-item p { margin: 7px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .agent-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    details.agent-card { border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; }
+    details.agent-card summary { cursor: pointer; font-size: 12px; font-weight: 750; }
+    details.agent-card p { margin: 9px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+    .warning { padding: 10px 12px; border-radius: 9px; background: #fff8e8; color: #75571c; font-size: 12px; }
+    .hidden { display: none; }
+
+    @media (max-width: 850px) {
+      .layout { grid-template-columns: 1fr; }
+      .side-panel { order: -1; }
+      .side-panel .step-list { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+      .side-panel .step { margin: 4px 0; }
+    }
+    @media (max-width: 600px) {
+      .shell { padding: 19px 13px 38px; }
+      .topbar { margin-bottom: 30px; }
+      .form-panel { padding: 17px; }
+      .mode-grid, .source-fields, .agent-grid { grid-template-columns: 1fr; }
+      .side-panel .step-list { grid-template-columns: 1fr; }
+      .submit-row { align-items: flex-start; flex-direction: column; }
+      .primary-button { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand-mark" aria-hidden="true">D</div>
+      <div>
+        <div class="brand-name">DelphiAgent</div>
+        <div class="brand-subtitle">Custom claim check</div>
+      </div>
+    </header>
+
+    <section class="hero">
+      <div class="eyebrow">A practical fact-checking workspace</div>
+      <h1>Check a claim, see the evidence.</h1>
+      <p>Try a quick model response or search for sources and run the Delphi pipeline.</p>
+    </section>
+
+    <div class="layout">
+      <section class="panel form-panel">
+        <h2 class="panel-heading">Start a check</h2>
+        <p class="panel-intro">This one-off check is separate from the RAWFC dataset evaluation.</p>
+
+        <form id="check-form">
+          <label class="field-label" for="claim">Claim</label>
+          <textarea id="claim" name="claim" maxlength="2000" required placeholder="Write the statement you want to check..."></textarea>
+
+          <div class="field-label mode-label">Choose a mode</div>
+          <div class="mode-grid">
+            <label class="mode-option">
+              <input type="radio" name="mode" value="quick" checked>
+              <span class="mode-card">
+                <strong>Quick LLM check</strong>
+                <span>One model response. Sources are optional; without them, it is not evidence-grounded.</span>
+              </span>
+            </label>
+            <label class="mode-option">
+              <input type="radio" name="mode" value="pipeline">
+              <span class="mode-card">
+                <strong>Delphi pipeline</strong>
+                <span>Search for sources, verify evidence, then compare three fact-checkers and a Finalizer.</span>
+              </span>
+            </label>
+          </div>
+
+          <div class="source-heading">
+            <label class="field-label" for="source-text-1">Optional additional articles</label>
+            <button class="quiet-button" id="add-source" type="button">+ Add source</button>
+          </div>
+          <div class="source-list" id="source-list">
+            <div class="source-card">
+              <div class="source-card-head">
+                <span class="source-number">Source 1</span>
+              </div>
+              <div class="source-fields">
+                <input type="text" name="source-name" maxlength="160" placeholder="Publisher or source name">
+                <input type="url" name="source-link" maxlength="2048" placeholder="Optional source URL">
+              </div>
+              <textarea id="source-text-1" name="source-content" maxlength="30000" placeholder="Paste the article or source text here..."></textarea>
+            </div>
+          </div>
+          <p class="hint">Quick check uses only text you provide. The Delphi pipeline searches the web automatically; pasted articles are optional additions.</p>
+
+          <div class="submit-row">
+            <button class="primary-button" id="submit-button" type="submit">Run quick check</button>
+            <span class="privacy-note">Pipeline claims go to Tavily; claims and article text go to Cerebras for analysis. Custom checks are not added to dataset metrics.</span>
+          </div>
+          <p class="status" id="status" role="status" aria-live="polite"></p>
+        </form>
+      </section>
+
+      <aside class="panel side-panel">
+        <h2>What happens next</h2>
+        <div class="step-list">
+          <div class="step">
+            <span class="step-number">01</span>
+            <div><strong>Choose a mode</strong><p>Quick check is one model call. Delphi searches the web, then uses the project’s existing stages.</p></div>
+          </div>
+          <div class="step">
+            <span class="step-number">02</span>
+            <div><strong>Review sources</strong><p>Each check uses up to six sources: at least one Tavily result and up to five pasted articles.</p></div>
+          </div>
+          <div class="step">
+            <span class="step-number">03</span>
+            <div><strong>Review the result</strong><p>Inspect evidence, agent reasoning, and limitations. Custom claims have no ground-truth label.</p></div>
+          </div>
+        </div>
+        <div class="notice">The pipeline requires server-side TAVILY_API_KEY and CEREBRAS_API_KEY. Model outputs can be wrong; treat them as an aid for review, not proof.</div>
+      </aside>
+    </div>
+
+    <section class="results hidden" id="results" aria-live="polite"></section>
+  </main>
+
+  <script>
+    const form = document.getElementById("check-form");
+    const sourceList = document.getElementById("source-list");
+    const addSourceButton = document.getElementById("add-source");
+    const submitButton = document.getElementById("submit-button");
+    const statusNode = document.getElementById("status");
+    const resultsNode = document.getElementById("results");
+    const MAX_SOURCES = 5;
+
+    function currentMode() {
+      return form.querySelector('input[name="mode"]:checked').value;
+    }
+
+    function updateMode() {
+      const pipeline = currentMode() === "pipeline";
+      submitButton.textContent = pipeline ? "Run Delphi pipeline" : "Run quick check";
+      document.querySelector(".hint").textContent = pipeline
+        ? "The pipeline searches the web automatically. You may add up to five pasted articles; their URLs are not fetched."
+        : "Sources are optional for a quick check. Add text if you want the model to use it.";
+    }
+
+    function renumberSources() {
+      const cards = [...sourceList.querySelectorAll(".source-card")];
+      cards.forEach((card, index) => {
+        card.querySelector(".source-number").textContent = `Source ${index + 1}`;
+        const content = card.querySelector('[name="source-content"]');
+        content.id = `source-text-${index + 1}`;
+        card.querySelector(".field-label")?.setAttribute("for", content.id);
+        const removeButton = card.querySelector(".remove-source");
+        if (removeButton) removeButton.setAttribute("aria-label", `Remove source ${index + 1}`);
+      });
+      addSourceButton.disabled = cards.length >= MAX_SOURCES;
+      addSourceButton.setAttribute("aria-disabled", String(cards.length >= MAX_SOURCES));
+    }
+
+    function createSourceCard() {
+      const card = document.createElement("div");
+      card.className = "source-card";
+
+      const header = document.createElement("div");
+      header.className = "source-card-head";
+      const number = document.createElement("span");
+      number.className = "source-number";
+      header.append(number);
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "remove-source";
+      remove.textContent = "Remove";
+      remove.addEventListener("click", () => {
+        card.remove();
+        renumberSources();
+      });
+      header.append(remove);
+
+      const fields = document.createElement("div");
+      fields.className = "source-fields";
+      const name = document.createElement("input");
+      name.type = "text";
+      name.name = "source-name";
+      name.maxLength = 160;
+      name.placeholder = "Publisher or source name";
+      const link = document.createElement("input");
+      link.type = "url";
+      link.name = "source-link";
+      link.maxLength = 2048;
+      link.placeholder = "Optional source URL";
+      fields.append(name, link);
+
+      const content = document.createElement("textarea");
+      content.name = "source-content";
+      content.maxLength = 30000;
+      content.placeholder = "Paste the article or source text here...";
+
+      card.append(header, fields, content);
+      sourceList.append(card);
+      renumberSources();
+      content.focus();
+    }
+
+    function element(tag, text, className) {
+      const node = document.createElement(tag);
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      if (className) node.className = className;
+      return node;
+    }
+
+    function resultPanel(title, stage) {
+      const panel = element("section", null, "panel result-panel");
+      const heading = element("div", null, "result-title-row");
+      heading.append(element("h2", title));
+      if (stage) heading.append(element("span", stage, "stage-tag"));
+      panel.append(heading);
+      return panel;
+    }
+
+    function showQuickResult(result) {
+      const panel = resultPanel("Quick LLM response", "Single model");
+      panel.append(element("p", result.answer, "answer-text"));
+      panel.append(element("p", `Model: ${result.model}`, "subtle"));
+      panel.append(element(
+        "p",
+        "This is a model-only response, not an independently verified verdict.",
+        "warning"
+      ));
+      resultsNode.append(panel);
+    }
+
+    function showWebSources(result) {
+      const panel = resultPanel("Web sources found", "Tavily search");
+      panel.append(element("p", `Search query: ${result.search.query}`, "subtle"));
+      const list = element("div", null, "evidence-list");
+      result.search.sources.forEach((source) => {
+        const item = element("article", null, "evidence-item");
+        item.append(element("strong", source.title));
+        const link = element("a", source.url, "subtle");
+        link.href = source.url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        item.append(link);
+        item.append(element("p", source.snippet));
+        item.append(element(
+          "p",
+          source.content_kind === "full_text"
+            ? "Full page text was passed to evidence extraction."
+            : "Only the search excerpt was available for extraction.",
+          "subtle"
+        ));
+        if (source.truncated) {
+          item.append(element("p", "Source text was shortened before analysis.", "subtle"));
+        }
+        list.append(item);
+      });
+      panel.append(list);
+      resultsNode.append(panel);
+    }
+
+    function showExtraction(result) {
+      const panel = resultPanel("Evidence extraction", "Stage 1");
+      const list = element("div", null, "evidence-list");
+      result.extraction.forEach((report) => {
+        const item = element("article", null, "evidence-item");
+        const heading = report.source_name
+          ? `Report ${report.report_index} · ${report.source_name}`
+          : `Report ${report.report_index}`;
+        item.append(element("strong", heading));
+        item.append(element(
+          "p",
+          report.source_kind === "web_search"
+            ? `Collected by Tavily · ${report.source_text_kind === "full_text" ? "full text" : "search excerpt"}`
+            : "Pasted source",
+          "subtle"
+        ));
+        if (report.source_link) item.append(element("p", report.source_link, "subtle"));
+        if (report.search_excerpt) {
+          item.append(element("p", `Search excerpt: ${report.search_excerpt}`, "subtle"));
+        }
+        const evidence = Array.isArray(report.evidence)
+          ? report.evidence
+          : [report.evidence];
+        if (report.have_evidence === "true" && evidence.length) {
+          evidence.forEach((text) => item.append(element("p", text)));
+        } else {
+          item.append(element("p", "No relevant evidence was extracted.", "subtle"));
+        }
+        list.append(item);
+      });
+      panel.append(list);
+      resultsNode.append(panel);
+    }
+
+    function showVerification(result) {
+      const panel = resultPanel("Evidence verification", "Stage 2");
+      const summary = result.verification.verification_summary || {};
+      panel.append(element(
+        "p",
+        `Status: ${result.verification.verification_status}. ` +
+        `Supporting: ${summary.supporting_evidence_items || 0}; ` +
+        `refuting: ${summary.refuting_evidence_items || 0}; ` +
+        `neutral: ${summary.neutral_evidence_items || 0}; ` +
+        `insufficient: ${summary.insufficient_evidence_items || 0}.`,
+        "subtle"
+      ));
+      const list = element("div", null, "evidence-list");
+      (result.verification.evidence_assessments || []).forEach((assessment) => {
+        const item = element("article", null, "evidence-item");
+        const title = element("div", null, "result-title-row");
+        title.append(element("strong", `Evidence ${assessment.evidence_index}`));
+        title.append(element(
+          "span",
+          assessment.classification,
+          `badge ${String(assessment.classification).toLowerCase()}`
+        ));
+        title.append(element("span", assessment.scope, "badge"));
+        item.append(title);
+        item.append(element("p", assessment.evidence_text));
+        item.append(element("p", assessment.explanation, "subtle"));
+        list.append(item);
+      });
+      if (!list.childElementCount) {
+        list.append(element("p", "No evidence was available to assess.", "subtle"));
+      }
+      panel.append(list);
+
+      const contradictions = result.verification.contradictions || [];
+      if (contradictions.length) {
+        const conflict = element("div", null, "warning");
+        conflict.append(element("strong", "Reported contradictions"));
+        contradictions.forEach((item) => {
+          conflict.append(element(
+            "p",
+            `Evidence ${item.evidence_indices.join(" and ")}: ${item.explanation}`
+          ));
+        });
+        panel.append(conflict);
+      }
+      resultsNode.append(panel);
+    }
+
+    function showPrediction(result) {
+      const prediction = result.prediction;
+      const final = prediction.final;
+      const panel = resultPanel("Final assessment", "Stage 3");
+      const verdict = element("div", null, "result-title-row");
+      verdict.append(element("span", final.prediction, "badge"));
+      verdict.append(element("span", `Model: ${result.model}`, "subtle"));
+      panel.append(verdict);
+      panel.append(element("p", final.reasoning, "answer-text"));
+
+      const references = [
+        ["Supporting evidence", final.supporting_evidence || []],
+        ["Refuting evidence", final.refuting_evidence || []],
+      ].filter(([, items]) => items.length);
+      if (references.length) {
+        const referenceList = element("div", null, "evidence-list");
+        references.forEach(([label, items]) => {
+          const group = element("article", null, "evidence-item");
+          group.append(element("strong", label));
+          items.forEach((reference) => {
+            group.append(element(
+              "p",
+              `Evidence ${reference.evidence_index}: ${reference.reason}`
+            ));
+          });
+          referenceList.append(group);
+        });
+        panel.append(referenceList);
+      }
+
+      if (final.limitations?.length) {
+        const limitations = element("div", null, "warning");
+        limitations.append(element("strong", "Limitations"));
+        final.limitations.forEach((text) => limitations.append(element("p", text)));
+        panel.append(limitations);
+      }
+      if (result.notice) panel.append(element("p", result.notice, "subtle"));
+
+      const agentGrid = element("div", null, "agent-grid");
+      ["P", "M", "N"].forEach((role) => {
+        const response = prediction.agents[role];
+        const details = element("details", null, "agent-card");
+        details.append(element(
+          "summary",
+          `Fact Checker ${role} · ${response.prediction}`
+        ));
+        details.append(element("p", response.reasoning));
+        if (response.limitations?.length) {
+          details.append(element("p", `Limitations: ${response.limitations.join(" ")}`, "subtle"));
+        }
+        agentGrid.append(details);
+      });
+      panel.append(agentGrid);
+
+      if (prediction.synthesizer?.feedback) {
+        const synthesizer = resultPanel("Synthesizer review", "Coordination");
+        synthesizer.append(element("p", prediction.synthesizer.feedback));
+        resultsNode.append(synthesizer);
+      }
+      resultsNode.append(panel);
+    }
+
+    function renderResult(result) {
+      resultsNode.replaceChildren();
+      resultsNode.classList.remove("hidden");
+      resultsNode.append(element("h2", `Result for: ${result.claim}`, "panel-heading"));
+      if (result.mode === "quick") {
+        showQuickResult(result);
+        return;
+      }
+      showWebSources(result);
+      showExtraction(result);
+      showVerification(result);
+      showPrediction(result);
+    }
+
+    addSourceButton.addEventListener("click", () => {
+      if (sourceList.querySelectorAll(".source-card").length < MAX_SOURCES) {
+        createSourceCard();
+      }
+    });
+
+    form.querySelectorAll('input[name="mode"]').forEach((radio) => {
+      radio.addEventListener("change", updateMode);
+    });
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      statusNode.textContent = "";
+      statusNode.classList.remove("error");
+      resultsNode.classList.add("hidden");
+
+      const sources = [...sourceList.querySelectorAll(".source-card")].map((card) => ({
+        name: card.querySelector('[name="source-name"]').value,
+        link: card.querySelector('[name="source-link"]').value,
+        content: card.querySelector('[name="source-content"]').value,
+      })).filter((source) => source.content.trim());
+      const mode = currentMode();
+
+      submitButton.disabled = true;
+      statusNode.textContent = mode === "pipeline"
+        ? "Searching the web, then running extraction, verification, and prediction. This may take a few minutes..."
+        : "Waiting for the model response...";
+
+      try {
+        const response = await fetch("/api/check", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode,
+            claim: document.getElementById("claim").value,
+            sources,
+          }),
+        });
+        const responseText = await response.text();
+        let payload;
+        try {
+          payload = JSON.parse(responseText);
+        } catch {
+          throw new Error(
+            responseText.trim() ||
+            `Local service returned no JSON response (HTTP ${response.status}). Check the web_app.py terminal.`
+          );
+        }
+        if (!response.ok) throw new Error(payload.error || "The check failed.");
+        if (mode === "pipeline" && (
+          !payload.search ||
+          typeof payload.search.query !== "string" ||
+          !Array.isArray(payload.search.sources)
+        )) {
+          throw new Error(
+            "The running web server is outdated. Stop it and restart web_app.py from the project folder."
+          );
+        }
+        renderResult(payload);
+        statusNode.textContent = "Check complete.";
+      } catch (error) {
+        statusNode.textContent = error.message || "Unable to reach the local service.";
+        statusNode.classList.add("error");
+      } finally {
+        submitButton.disabled = false;
+      }
+    });
+
+    updateMode();
+    renumberSources();
+  </script>
+</body>
+</html>

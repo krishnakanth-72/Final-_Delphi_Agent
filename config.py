@@ -1,6 +1,8 @@
 """Model configuration for the DelphiAgent AutoGen clients."""
 
+import getpass
 import os
+import sys
 
 
 class ModelConfig:
@@ -25,6 +27,27 @@ class ModelConfig:
                 "model": "inkling-2-small",
             }
         }
+
+    @classmethod
+    def prompt_for_api_key(cls, stage_name):
+        """Prompt securely and retain the key only in this process."""
+        if not sys.stdin.isatty():
+            raise RuntimeError(
+                f"An interactive terminal is required to enter {cls.API_KEY_ENV}."
+            )
+
+        print(
+            f"\n{stage_name}: API key required. "
+            "Input is hidden and will not be saved.",
+            flush=True,
+        )
+        api_key = getpass.getpass(
+            f"{cls.API_KEY_ENV}: "
+        ).strip()
+        if not api_key:
+            raise ValueError(f"{cls.API_KEY_ENV} cannot be empty.")
+
+        os.environ[cls.API_KEY_ENV] = api_key
 
     def get_config(self, model_name):
         """Return a fresh AutoGen-compatible config for the requested model."""

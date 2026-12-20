@@ -1709,6 +1709,8 @@ def _run_prediction_pipeline():
     if args.adaptive_verification and args.dataset != "RAWFC":
         parser.error("--adaptive_verification currently supports RAWFC only")
 
+    ModelConfig.prompt_for_api_key("Stage 3 - prediction")
+
     calibration_temperatures = None
     if args.calibration_file is not None:
         calibration_data = json.loads(

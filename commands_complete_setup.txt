@@ -30,16 +30,11 @@ if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed." }
 
 
 # ---------------------------------------------------------------------------
-# 2. Configure the API key for this PowerShell session
+# 2. API key handling
 # ---------------------------------------------------------------------------
-# Replace the placeholder with your real key. Do not commit the key to Git
-# or save it in this text file.
-
-$env:CEREBRAS_API_KEY = "YOUR_REAL_API_KEY"
-if ([string]::IsNullOrWhiteSpace($env:CEREBRAS_API_KEY) -or
-    $env:CEREBRAS_API_KEY -eq "YOUR_REAL_API_KEY") {
-    throw "Set a real CEREBRAS_API_KEY before running the pipeline."
-}
+# Stage 1, 2, and 3 prompt for the key without echoing it to the terminal.
+# The key is kept only in the stage's process memory and is never written here.
+Remove-Item Env:CEREBRAS_API_KEY -ErrorAction SilentlyContinue
 
 
 # ---------------------------------------------------------------------------

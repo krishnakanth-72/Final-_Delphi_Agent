@@ -28,7 +28,7 @@ if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
 # Keep the project root absolute so CLI defaults work from any working directory.
-DEFAULT_TOP_K_REPORTS = 5
+DEFAULT_TOP_K_REPORTS = 10
 MAX_RESPONSE_ATTEMPTS = 3
 
 
@@ -458,6 +458,8 @@ def main():
 
     if args.top_k <= 0:
         parser.error("--top_k must be greater than zero")
+
+    ModelConfig.prompt_for_api_key("Stage 1 - evidence extraction")
 
     data = load_data(
         args.data_dir,

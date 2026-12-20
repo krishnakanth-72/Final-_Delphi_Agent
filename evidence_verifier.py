@@ -974,6 +974,8 @@ def main():
 
     args = parser.parse_args()
 
+    ModelConfig.prompt_for_api_key("Stage 2 - evidence verification")
+
     data_root = Path(args.data_dir)
     output_root = Path(args.output_dir)
     if args.experiment_id:
